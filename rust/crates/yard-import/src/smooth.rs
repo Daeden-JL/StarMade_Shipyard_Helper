@@ -38,6 +38,16 @@ const WALL: f64 = 0.04;
 const NOISE: f64 = 0.02;
 /// With less surface than this in all, the cell is a speck.
 const SPECK: f64 = 1e-3;
+/// A sheet whose normal lies within this cosine (twenty degrees) of the
+/// diagonal of the three axes is taken for one that slants across all
+/// three alike. No block fits a slant between that and a wedge's, and what
+/// the smoothing of steps makes of one is a field of pits; as diagonal
+/// facets with a step between them now and then it is flush.
+const DIAGONAL: f64 = 0.94;
+/// A piece of surface whose normal lies this much along an axis, within
+/// `ON_A_SIDE` of the cell's side across that axis, lies flat on that side.
+const ALONG_AN_AXIS: f64 = 0.9999;
+const ON_A_SIDE: f64 = 1e-3;
 /// How far past a plane a sample point may be and still count as on it.
 const ON_THE_PLANE: f64 = 1e-6;
 /// How much the neighbours' agreement with the best reading must beat
@@ -143,6 +153,15 @@ pub(crate) struct Patch {
     second: Option<Box<Sheet>>,
     /// Surface that fits neither sheet.
     stray: f32,
+    /// Surface lying flat on one of the cell's own sides: it cuts nothing
+    /// off the cell, so where other surface passes through the cell it is
+    /// left out of the reckoning (the tip of a sharp nose is one slanting
+    /// sheet, not that sheet and the two faces it ends on). Where it is all
+    /// there is, it says which side of it the cell is on.
+    flush: Option<Box<Sheet>>,
+    /// The sides of the cell such surface lies on: bit `2 k` for the low
+    /// side across axis `k`, `2 k + 1` for the high one.
+    flush_sides: u8,
     /// The triangle with the most surface in the cell, and how much.
     pub(crate) triangle: u32,
     biggest: f32,
@@ -152,6 +171,18 @@ impl Patch {
     /// Adds a piece of triangle `triangle`: its area, the middle of it and
     /// the triangle's unit normal.
     pub(crate) fn add(&mut self, triangle: u32, area: f64, at: V3, normal: V3) {
+        if area as f32 > self.biggest {
+            self.biggest = area as f32;
+            self.triangle = triangle;
+        }
+        if let Some(k) = (0..3).find(|&k| normal[k].abs() > ALONG_AN_AXIS && (at[k] < ON_A_SIDE || at[k] > 1.0 - ON_A_SIDE)) {
+            self.flush_sides |= 1 << (2 * k + usize::from(at[k] > 0.5));
+            let flush = self.flush.get_or_insert_with(|| Box::new(Sheet::starts(normal)));
+            if flush.takes(normal) {
+                flush.add(area, at, normal);
+            }
+            return;
+        }
         if self.first.area == 0.0 {
             self.first = Sheet::starts(normal);
         }
@@ -166,10 +197,6 @@ impl Patch {
                 _ => self.stray += area as f32,
             }
         }
-        if area as f32 > self.biggest {
-            self.biggest = area as f32;
-            self.triangle = triangle;
-        }
     }
 
     /// Which of the cell's sample points are in the model, bit
@@ -177,8 +204,26 @@ impl Patch {
     /// one flat sheet or two meeting at an edge (or the neighbours cannot
     /// say which side is the model). `solid` tells whether the neighbouring
     /// cell at a step from this one is part of the model.
-    pub(crate) fn samples(&self, solid: impl Fn([i32; 3]) -> bool) -> Option<u64> {
+    ///
+    /// A single sheet that slants across all three axes alike (within
+    /// [`DIAGONAL`] of it) is taken for the nearest plane that does so
+    /// exactly and passes through the corners of cells, where `snap` allows:
+    /// such a wall is then cut the same way in every cell along it, a layer
+    /// of heptas with tetras filling the notches between them, flush,
+    /// wherever it lies in the grid. `cell` is the cell's place in the grid.
+    /// The second value says whether that was done.
+    #[cfg(test)]
+    fn plain(&self, solid: impl Fn([i32; 3]) -> bool) -> Option<u64> {
+        self.samples(solid, [0; 3], false).map(|(mask, _)| mask)
+    }
+
+    pub(crate) fn samples(&self, solid: impl Fn([i32; 3]) -> bool, cell: [i64; 3], snap: bool) -> Option<(u64, bool)> {
         let total = f64::from(self.first.area) + self.second.as_ref().map_or(0.0, |s| f64::from(s.area)) + f64::from(self.stray);
+        if total < SPECK {
+            if let Some(flush) = &self.flush {
+                return Patch { first: **flush, ..Patch::default() }.samples(solid, cell, false);
+            }
+        }
         if total < SPECK || f64::from(self.stray) >= NOISE {
             return None;
         }
@@ -190,6 +235,20 @@ impl Patch {
         }
         if planes.is_empty() {
             return None;
+        }
+        let mut snapped = false;
+        if let (true, [(n, offset)]) = (snap, &planes[..]) {
+            if n.iter().map(|v| v.abs()).sum::<f64>() / 3f64.sqrt() >= DIAGONAL {
+                let sign = n.map(|v| v.signum());
+                // The point of the sheet nearest the middle of the cell, and the
+                // exact diagonal plane through it, as sum(sign * x) = c over the grid.
+                let lift = offset - dot(*n, [0.5; 3]);
+                let here: f64 = (0..3).map(|k| sign[k] * cell[k] as f64).sum();
+                let c: f64 = here + (0..3).map(|k| sign[k] * (0.5 + n[k] * lift)).sum::<f64>();
+                let root = 3f64.sqrt();
+                planes = vec![(sign.map(|v| v / root), (c.round() - here) / root)];
+                snapped = true;
+            }
         }
         // The readings: each plane facing out or in, and with two planes the
         // model inside both or inside either.
@@ -215,6 +274,11 @@ impl Patch {
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     if (dx, dy, dz) == (0, 0, 0) {
+                        continue;
+                    }
+                    // Nor does one across a side the model's own face lies on: the
+                    // slanting sheet ends there, whatever is beyond.
+                    if [dx, dy, dz].iter().enumerate().any(|(k, &d)| d != 0 && self.flush_sides >> (2 * k + usize::from(d > 0)) & 1 == 1) {
                         continue;
                     }
                     let middle = [0.5 + f64::from(dx), 0.5 + f64::from(dy), 0.5 + f64::from(dz)];
@@ -248,7 +312,7 @@ impl Patch {
                 }
             }
         }
-        Some(bits)
+        Some((bits, snapped))
     }
 }
 
@@ -292,7 +356,7 @@ mod tests {
 
     #[test]
     fn a_level_sheet_takes_the_samples_below_it() {
-        let bits = patch(&[([0.5, 0.5, 0.5], [0.0, 1.0, 0.0])]).samples(below(0.5)).unwrap();
+        let bits = patch(&[([0.5, 0.5, 0.5], [0.0, 1.0, 0.0])]).plain(below(0.5)).unwrap();
         // The plane runs between two layers of samples, so half are in.
         assert_eq!(bits.count_ones(), 32);
         // The sample at the bottom corner is in, the top one is out.
@@ -302,8 +366,8 @@ mod tests {
 
     #[test]
     fn the_sheet_is_found_whichever_way_its_normal_was_written() {
-        let up = patch(&[([0.5, 0.75, 0.5], [0.0, 1.0, 0.0])]).samples(below(0.75)).unwrap();
-        let down = patch(&[([0.5, 0.75, 0.5], [0.0, -1.0, 0.0])]).samples(below(0.75)).unwrap();
+        let up = patch(&[([0.5, 0.75, 0.5], [0.0, 1.0, 0.0])]).plain(below(0.75)).unwrap();
+        let down = patch(&[([0.5, 0.75, 0.5], [0.0, -1.0, 0.0])]).plain(below(0.75)).unwrap();
         assert_eq!(up, down);
         assert_eq!(up.count_ones(), 48);
     }
@@ -311,7 +375,7 @@ mod tests {
     #[test]
     fn a_slanted_sheet_takes_the_corner_side_of_it() {
         // The plane x + y = 1 through the middle; the model is below it.
-        let bits = patch(&[([0.5, 0.5, 0.5], [1.0, 1.0, 0.0])]).samples(|d| f64::from(d[0]) + f64::from(d[1]) < 0.0).unwrap();
+        let bits = patch(&[([0.5, 0.5, 0.5], [1.0, 1.0, 0.0])]).plain(|d| f64::from(d[0]) + f64::from(d[1]) < 0.0).unwrap();
         // Ten of the sixteen in each layer: six below the plane and four on it.
         assert_eq!(bits.count_ones(), 40);
         // The corner at x = y = 0 is in, the opposite one is out.
@@ -324,7 +388,7 @@ mod tests {
         // The model is the part with x and y below a half: the top face at
         // y = 0.5 over the left half, the right face at x = 0.5 below it.
         let p = patch(&[([0.3, 0.5, 0.5], [0.0, 1.0, 0.0]), ([0.5, 0.3, 0.5], [1.0, 0.0, 0.0])]);
-        let bits = p.samples(|d| d[0] < 0 && d[1] < 0).unwrap();
+        let bits = p.plain(|d| d[0] < 0 && d[1] < 0).unwrap();
         assert_eq!(bits.count_ones(), 16);
         for z in 0..SAMPLES {
             for y in 0..SAMPLES {
@@ -340,26 +404,26 @@ mod tests {
         // The model is everything but the corner where x and y are above a
         // half: the floor at y = 0.5 on the right, the wall at x = 0.5 above.
         let p = patch(&[([0.7, 0.5, 0.5], [0.0, 1.0, 0.0]), ([0.5, 0.7, 0.5], [1.0, 0.0, 0.0])]);
-        let bits = p.samples(|d| d[0] < 0 || d[1] < 0).unwrap();
+        let bits = p.plain(|d| d[0] < 0 || d[1] < 0).unwrap();
         assert_eq!(bits.count_ones(), 48);
     }
 
     #[test]
     fn three_sheets_are_a_corner_and_left_alone() {
         let p = patch(&[([0.3, 0.5, 0.5], [0.0, 1.0, 0.0]), ([0.5, 0.3, 0.5], [1.0, 0.0, 0.0]), ([0.5, 0.5, 0.3], [0.0, 0.0, 1.0])]);
-        assert_eq!(p.samples(|d| d[0] < 0 && d[1] < 0 && d[2] < 0), None);
+        assert_eq!(p.plain(|d| d[0] < 0 && d[1] < 0 && d[2] < 0), None);
     }
 
     #[test]
     fn two_sheets_apart_are_a_thin_wall_and_left_alone() {
         let p = patch(&[([0.5, 0.2, 0.5], [0.0, 1.0, 0.0]), ([0.5, 0.8, 0.5], [0.0, -1.0, 0.0])]);
-        assert_eq!(p.samples(below(0.5)), None);
+        assert_eq!(p.plain(below(0.5)), None);
     }
 
     #[test]
     fn a_plate_thinner_than_a_cell_is_a_wall_whose_faces_are_close() {
         let p = patch(&[([0.5, 0.45, 0.5], [0.0, 1.0, 0.0]), ([0.5, 0.55, 0.5], [0.0, -1.0, 0.0])]);
-        assert_eq!(p.samples(below(0.5)), None);
+        assert_eq!(p.plain(below(0.5)), None);
     }
 
     #[test]
@@ -368,18 +432,18 @@ mod tests {
         for (area, at, n) in pieces([0.5, 0.5, 0.5], [0.0, -1.0, 0.0]).into_iter().take(3) {
             p.add(2, area, at, n);
         }
-        assert_eq!(p.samples(below(0.5)).map(u64::count_ones), Some(32));
+        assert_eq!(p.plain(below(0.5)).map(u64::count_ones), Some(32));
     }
 
     #[test]
     fn a_speck_and_neighbours_that_cannot_decide_are_left_alone() {
         let mut speck = Patch::default();
         speck.add(1, 1e-5, [0.5; 3], [0.0, 1.0, 0.0]);
-        assert_eq!(speck.samples(below(0.5)), None);
+        assert_eq!(speck.plain(below(0.5)), None);
         // Every neighbour on the level of the cell solid: nothing says which
         // side of the plane is the model.
         let flat = patch(&[([0.5, 0.5, 0.5], [0.0, 1.0, 0.0])]);
-        assert_eq!(flat.samples(|d| d[1] == 0), None);
+        assert_eq!(flat.plain(|d| d[1] == 0), None);
     }
 
     #[test]
@@ -391,12 +455,12 @@ mod tests {
             let angle = (f64::from(i) - 4.0) * 0.1;
             p.add(1, 0.1, [0.5, 0.5, 0.5], [angle.sin(), angle.cos(), 0.0]);
         }
-        assert!(p.samples(below(0.5)).is_some(), "a gentle bend is a sheet");
+        assert!(p.plain(below(0.5)).is_some(), "a gentle bend is a sheet");
         let mut bent = Patch::default();
         for i in 0..9 {
             let angle = (f64::from(i) - 4.0) * 0.12;
             bent.add(1, 0.1, [0.5, 0.5, 0.5], [angle.sin(), angle.cos(), 0.0]);
         }
-        assert!(bent.samples(below(0.5)).is_none(), "a sharp bend is not");
+        assert!(bent.plain(below(0.5)).is_none(), "a sharp bend is not");
     }
 }

@@ -2,7 +2,7 @@
 //! panel of brush size and mirror planes.
 
 use crate::entity_label;
-use crate::work::{self, BrushShape, Ctx, Grab, PaintMode, Tool, MAX_BRUSH, MAX_REACH, MIN_REACH};
+use crate::work::{self, BrushShape, Ctx, Grab, PaintMode, StretchAsk, Tool, MAX_BRUSH, MAX_REACH, MIN_REACH};
 use leptos::prelude::*;
 use std::collections::BTreeSet;
 use yard_core::api::ClientBlock;
@@ -405,8 +405,28 @@ pub fn BuildPanel(ctx: Ctx) -> impl IntoView {
                     }}
                 </p>
                 <p class="empty">
-                    "The blocks within reach follow the point, the nearer the further: moved out of the hull they stretch after it and blocks are added; moved into it the hull caves in and blocks are taken away. Moving the point back gives back what was there. Each press is one step for Undo. The mirror planes are not used."
+                    "The blocks within reach follow the point, the nearer the further: moved out of the hull they stretch after it and blocks are added; moved into it the hull caves in and blocks are taken away. Moving the point back gives back what was there. What you see while moving is a preview: Save (or Enter) makes it part of the design as one step for Undo, and Reset takes it all back to how the design was before. The mirror planes are not used."
                 </p>
+                <Show when=move || ctx.stretch_unsaved.get()>
+                    <p class="empty"><strong>"Not saved yet."</strong>" The design is shown stretched, but nothing has been changed until you save."</p>
+                </Show>
+                <div class="shapes">
+                    <button disabled=move || !ctx.stretch_unsaved.get() on:click=move |_| ctx.save_stretch()>"Save"</button>
+                    <button disabled=move || !ctx.stretch_unsaved.get() on:click=move |_| ctx.reset_stretch()>"Reset"</button>
+                </div>
+                <Show when=move || ctx.stretch_ask.get().is_some()>
+                    <div class="stretch-ask">
+                        <p>{move || match ctx.stretch_ask.get() {
+                            Some(StretchAsk::Take(_)) => "Save the stretching before taking hold of another block?",
+                            _ => "Save the stretching before letting go?",
+                        }}</p>
+                        <div class="shapes">
+                            <button on:click=move |_| ctx.answer_stretch(Some(true))>"Save"</button>
+                            <button on:click=move |_| ctx.answer_stretch(Some(false))>"Reset"</button>
+                            <button on:click=move |_| ctx.answer_stretch(None)>"Keep stretching"</button>
+                        </div>
+                    </div>
+                </Show>
                 <button disabled=move || ctx.stretch.get().is_none() on:click=move |_| ctx.release_stretch()>"Let go"</button>
             </Show>
             <Show when=move || ctx.tool.get() == Tool::Smooth>
@@ -425,6 +445,11 @@ pub fn BuildPanel(ctx: Ctx) -> impl IntoView {
                     <input type="checkbox" prop:checked=move || ctx.smooth_sharpen.get()
                            on:change=move |ev| ctx.smooth_sharpen.set(event_target_checked(&ev))/>
                     "Sharpen edges: carry slopes on through the blocks they end against"
+                </label>
+                <label class="check" title="Where the hull steps down one block after two to eight blocks, with the next step up behind, the blocks of that tread become slabs, a quarter of a block thinner each toward the edge, so a gentle slope comes down evenly instead of in one-block steps. Steps one block long still get wedges; a deck with no step up behind it stays flat. Right-click with this on turns slabs back into whole blocks too.">
+                    <input type="checkbox" prop:checked=move || ctx.smooth_slabs.get()
+                           on:change=move |ev| ctx.smooth_slabs.set(event_target_checked(&ev))/>
+                    "Slabs on gentle slopes: ramp the treads of shallow steps"
                 </label>
                 <p class="empty">
                     "Click to put wedges on the outer edges of steps inside the brush (set its size below), with corner pieces and heptas where the edges meet. A higher step height bevels taller drops. With the inside too, the inner face of a thin hull gets wedges in its notches, so it slopes like the outer face. Right-click turns wedges, corners, tetras and heptas in the brush back into whole blocks (and takes out the notch wedges)."

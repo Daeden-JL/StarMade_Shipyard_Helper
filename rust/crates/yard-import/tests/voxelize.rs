@@ -164,6 +164,81 @@ fn a_rod_thinner_than_a_block_that_passes_between_cell_centres_is_not_lost() {
 }
 
 #[test]
+fn a_slanted_end_leaves_no_lone_blocks_sticking_out() {
+    // A gun barrel that narrows to its muzzle, lying anywhere on the grid.
+    // Its slanted faces clip the corners of cells whose centre lines they
+    // miss; those must not come out as blocks that touch the barrel only
+    // along an edge or at a corner.
+    for shift in 0..40 {
+        let s = shift as f32 * 0.137;
+        let (dx, dy, dz) = (s % 1.0, (s * 1.7) % 1.0, (s * 2.3) % 1.0);
+        let (wide, narrow) = ([[4.0 + dx, 5.0 + dy], [10.0 + dx, 9.0 + dy]], [[5.4 + dx, 6.1 + dy], [8.6 + dx, 7.9 + dy]]);
+        let at = |i: usize| {
+            let end = if i >> 2 == 0 { wide } else { narrow };
+            [end[i & 1][0], end[i >> 1 & 1][1], if i >> 2 == 0 { 3.0 + dz } else { 17.0 + dz }]
+        };
+        let mut triangles: Vec<Triangle> = common::cube_triangles().into_iter().map(|t| Triangle { corners: t.map(at), paint: Paint::None }).collect();
+        // Two small boxes pin the grid to twenty cells a side.
+        triangles.extend(plain_box([0.0; 3], [0.5; 3]));
+        triangles.extend(plain_box([19.5; 3], [20.0; 3]));
+        let voxels = voxelize(&model(triangles), &options(20, false)).unwrap();
+        let filled: std::collections::HashSet<[i32; 3]> = voxels.cells.iter().map(|c| c.pos.map(i32::from)).collect();
+        for c in voxels.cells.iter().filter(|c| (2..18).contains(&c.pos[2])) {
+            let p = c.pos.map(i32::from);
+            let joined = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].iter().any(|d| filled.contains(&[p[0] + d[0], p[1] + d[1], p[2] + d[2]]));
+            assert!(joined, "a lone block at {p:?} with the barrel moved by ({dx}, {dy}, {dz})");
+        }
+    }
+}
+
+#[test]
+fn straightening_keeps_a_barrel_that_leans_a_little_from_jumping_over_a_block() {
+    // A square barrel 30 long whose far end sits most of a block to the
+    // side and above its near end.
+    let at = |i: usize| {
+        let far = i >> 2 == 1;
+        let (dx, dy) = if far { (0.9, 0.8) } else { (0.0, 0.0) };
+        [10.3 + dx + if i & 1 == 1 { 4.2 } else { 0.0 }, 12.4 + dy + if i >> 1 & 1 == 1 { 3.7 } else { 0.0 }, if far { 35.0 } else { 5.0 }]
+    };
+    let mut triangles: Vec<Triangle> = common::cube_triangles().into_iter().map(|t| Triangle { corners: t.map(at), paint: Paint::None }).collect();
+    // Two small boxes pin the grid to forty cells a side.
+    triangles.extend(plain_box([0.0; 3], [0.5; 3]));
+    triangles.extend(plain_box([39.5; 3], [40.0; 3]));
+    let sections = |straighten: bool| {
+        let voxels = voxelize(&model(triangles.clone()), &Options { straighten, ..options(40, true) }).unwrap();
+        let mut found = std::collections::BTreeSet::new();
+        for z in 6..34u16 {
+            let mut section: Vec<[u16; 2]> = voxels.cells.iter().filter(|c| c.pos[2] == z).map(|c| [c.pos[0], c.pos[1]]).collect();
+            section.sort();
+            found.insert(section);
+        }
+        found
+    };
+    // Cut as it lies it changes its cross-section along the way; straightened it has one.
+    assert!(sections(false).len() > 1);
+    let straight = sections(true);
+    assert_eq!(straight.len(), 1, "{straight:?}");
+    // And it is still about as thick as it was: 4.2 by 3.7, which touches
+    // five cells by five at the most.
+    let blocks = straight.iter().next().unwrap().len();
+    assert!((12..=25).contains(&blocks), "{blocks}");
+}
+
+#[test]
+fn straightening_leaves_a_real_slope_and_a_box_on_the_grid_alone() {
+    // A ramp rising 10 over 20 is no nearly flat face, and a cube is flat already.
+    let ramp = vec![
+        Triangle { corners: [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 10.0, 20.0]], paint: Paint::None },
+        Triangle { corners: [[0.0, 0.0, 0.0], [20.0, 10.0, 20.0], [0.0, 10.0, 20.0]], paint: Paint::None },
+    ];
+    for triangles in [ramp, plain_box([0.0; 3], [1.0; 3])] {
+        let plain = voxelize(&model(triangles.clone()), &options(20, false)).unwrap();
+        let straight = voxelize(&model(triangles), &Options { straighten: true, ..options(20, false) }).unwrap();
+        assert_eq!(plain.cells, straight.cells);
+    }
+}
+
+#[test]
 fn a_model_drawn_on_whole_numbers_keeps_its_exact_shape() {
     // An L of three unit cubes, as a block model exported as a mesh, at its
     // own size: the blocks come back exactly.
@@ -230,7 +305,7 @@ fn marked_box() -> Model {
 
 #[test]
 fn with_y_up_the_files_axes_are_the_ships_axes() {
-    let voxels = voxelize(&marked_box(), &Options { longest: 16, solid: false, up: Some(Up::Y), turn: 0, mirror: false, smooth: false, shell: 1 }).unwrap();
+    let voxels = voxelize(&marked_box(), &Options { longest: 16, solid: false, up: Some(Up::Y), turn: 0, mirror: false, smooth: false, shell: 1, straighten: false }).unwrap();
     assert_eq!(voxels.size, [16, 12, 8]);
     assert_eq!(colour(&voxels, [15, 6, 4]), Some(RED));
     assert_eq!(colour(&voxels, [8, 11, 4]), Some(GREEN));
@@ -240,7 +315,7 @@ fn with_y_up_the_files_axes_are_the_ships_axes() {
 
 #[test]
 fn with_z_up_the_files_z_becomes_up_and_its_minus_y_the_nose() {
-    let voxels = voxelize(&marked_box(), &Options { longest: 16, solid: false, up: Some(Up::Z), turn: 0, mirror: false, smooth: false, shell: 1 }).unwrap();
+    let voxels = voxelize(&marked_box(), &Options { longest: 16, solid: false, up: Some(Up::Z), turn: 0, mirror: false, smooth: false, shell: 1, straighten: false }).unwrap();
     assert_eq!(voxels.size, [16, 8, 12]);
     assert_eq!(colour(&voxels, [15, 4, 6]), Some(RED));
     // The file's +z (blue) is on top, its +y (green) at the back.
@@ -250,7 +325,7 @@ fn with_z_up_the_files_z_becomes_up_and_its_minus_y_the_nose() {
 
 #[test]
 fn each_quarter_turn_swings_the_nose_to_the_left() {
-    let turned = |turn| voxelize(&marked_box(), &Options { longest: 16, solid: false, up: Some(Up::Y), turn, mirror: false, smooth: false, shell: 1 }).unwrap();
+    let turned = |turn| voxelize(&marked_box(), &Options { longest: 16, solid: false, up: Some(Up::Y), turn, mirror: false, smooth: false, shell: 1, straighten: false }).unwrap();
     // Once: what pointed forward (+z, blue) points left (+x); what pointed
     // left (+x, red) points back.
     let once = turned(1);
@@ -273,7 +348,7 @@ fn each_quarter_turn_swings_the_nose_to_the_left() {
 
 #[test]
 fn mirroring_swaps_left_and_right_only() {
-    let voxels = voxelize(&marked_box(), &Options { longest: 16, solid: true, up: Some(Up::Y), turn: 0, mirror: true, smooth: false, shell: 1 }).unwrap();
+    let voxels = voxelize(&marked_box(), &Options { longest: 16, solid: true, up: Some(Up::Y), turn: 0, mirror: true, smooth: false, shell: 1, straighten: false }).unwrap();
     assert_eq!(colour(&voxels, [0, 6, 4]), Some(RED));
     assert_eq!(colour(&voxels, [8, 11, 4]), Some(GREEN));
     assert_eq!(colour(&voxels, [8, 6, 7]), Some(BLUE));
@@ -383,7 +458,7 @@ fn ready_made_blocks_are_laid_out_as_they_are_and_turned_as_asked() {
     assert_eq!(colour(&voxels, [0, 0, 0]), Some(GREEN));
     assert_eq!(colour(&voxels, [2, 1, 1]), Some(RED));
     assert!(cell(&voxels, [1, 0, 0]).is_none());
-    let turned = voxelize(&block_model(), &Options { longest: 64, solid: false, up: Some(Up::Y), turn: 1, mirror: true, smooth: false, shell: 1 }).unwrap();
+    let turned = voxelize(&block_model(), &Options { longest: 64, solid: false, up: Some(Up::Y), turn: 1, mirror: true, smooth: false, shell: 1, straighten: false }).unwrap();
     // Y up: (x, y, z); a quarter turn: (z, y, -x); mirrored: (-z, y, -x).
     assert_eq!(turned.size, [2, 2, 3]);
     assert_eq!(colour(&turned, [0, 1, 2]), Some(GREEN));
@@ -506,10 +581,38 @@ fn smoothing_a_ball_is_closer_to_the_ball_than_the_blocks_alone() {
 fn smoothing_a_hollow_ball_has_the_same_shell_as_a_solid_one() {
     let ball = model(ball(1.0, 32, 64));
     let solid = voxelize(&ball, &smooth(16, true)).unwrap();
-    let hollow = voxelize(&ball, &smooth(16, false)).unwrap();
+    // With a shell two thick: where the ball slants across all three axes, the
+    // tetras of the wall rest on the heptas behind them, as in a solid one.
+    let hollow = voxelize(&ball, &Options { shell: 2, ..smooth(16, false) }).unwrap();
     let shell = |v: &Voxels| v.cells.iter().filter(|c| !c.inside).map(|c| (c.pos, c.partial)).collect::<Vec<_>>();
-    assert_eq!(shell(&solid), shell(&hollow));
-    assert!(hollow.cells.iter().all(|c| !c.inside));
+    assert!(shell(&solid) == shell(&hollow), "the shells differ");
+    // One thick, there is nothing behind for a tetra to rest on: the wall is
+    // cut as the model has it, and every block is of the surface.
+    let thin = voxelize(&ball, &smooth(16, false)).unwrap();
+    assert!(thin.cells.iter().all(|c| !c.inside));
+    assert!(thin.cells.len() <= shell(&solid).len());
+}
+
+#[test]
+fn a_wall_across_all_three_axes_is_heptas_with_a_tetra_in_every_notch_wherever_it_lies() {
+    // A plate 16 by 16 with the corner of a cube on it, cut off by a wall
+    // across all three axes that passes through no corner of a cell.
+    for reach in [12.0, 12.3, 12.5, 12.8] {
+        let plate = [[0.0, -1.0, 0.0], [16.0, -1.0, 0.0], [16.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, -1.0, 16.0], [16.0, -1.0, 16.0], [16.0, 0.0, 16.0], [0.0, 0.0, 16.0]];
+        let mut triangles = solid_of(&plate, &[&[0, 1, 2, 3], &[4, 7, 6, 5], &[0, 4, 5, 1], &[3, 2, 6, 7], &[0, 3, 7, 4], &[1, 5, 6, 2]]);
+        let corner = [[0.0, 0.0, 0.0], [reach, 0.0, 0.0], [0.0, reach, 0.0], [0.0, 0.0, reach]];
+        triangles.extend(solid_of(&corner, &[&[0, 2, 1], &[0, 1, 3], &[0, 3, 2], &[1, 2, 3]]));
+        let voxels = voxelize(&model(triangles), &Options { straighten: false, ..smooth(16, true) }).unwrap();
+        let filled = |c: &yard_import::Cell| c.partial.map(u64::count_ones);
+        let heptas: Vec<[u16; 3]> = voxels.cells.iter().filter(|c| filled(c) == Some(54)).map(|c| c.pos).collect();
+        let tetras: std::collections::HashSet<[u16; 3]> = voxels.cells.iter().filter(|c| filled(c) == Some(10)).map(|c| c.pos).collect();
+        assert!(heptas.len() >= 60, "{} heptas at {reach}", heptas.len());
+        // In front of every hepta of the wall, each way, a tetra or a block: no notch is left open.
+        let present: std::collections::HashSet<[u16; 3]> = voxels.cells.iter().map(|c| c.pos).collect();
+        let open = heptas.iter().flat_map(|p| [[p[0] + 1, p[1], p[2]], [p[0], p[1] + 1, p[2]], [p[0], p[1], p[2] + 1]]).filter(|q| !present.contains(q)).count();
+        assert_eq!(open, 0, "{open} notches left open at {reach}");
+        assert!(tetras.len() >= heptas.len(), "{} tetras for {} heptas at {reach}", tetras.len(), heptas.len());
+    }
 }
 
 #[test]

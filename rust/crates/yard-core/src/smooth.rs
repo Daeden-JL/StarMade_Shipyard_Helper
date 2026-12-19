@@ -80,6 +80,32 @@ pub fn forms() -> &'static [Form] {
     })
 }
 
+/// The slabs: a block three quarters, a half and a quarter thick, lying
+/// against each of the six sides of its cell. Kept apart from [`forms`]:
+/// they are only chosen where asked for.
+pub fn slab_forms() -> &'static [Form] {
+    static SLABS: OnceLock<Vec<Form>> = OnceLock::new();
+    SLABS.get_or_init(|| {
+        let mut out = Vec::new();
+        for slab in 1..=3u8 {
+            for orientation in 0..ShapeSet::choices(Shape::Cube, true) {
+                let samples = samples_of(Shape::Cube, slab, orientation);
+                // The side it does not reach: the one whose layer of sample points is empty.
+                let open = (0..6).filter(|&side| side_layer(samples, side) == 0).fold(0u8, |m, side| m | 1 << side);
+                if samples != 0 && samples != u64::MAX && !out.iter().any(|f: &Form| f.samples == samples) {
+                    out.push(Form { shape: Shape::Cube, slab, orientation, samples, open });
+                }
+            }
+        }
+        out
+    })
+}
+
+/// The slab that fills exactly these sample points, if one does.
+pub fn slab_form(samples: u64) -> Option<Form> {
+    slab_forms().iter().find(|f| f.samples == samples).copied()
+}
+
 /// How much worse it is for a shape to fill a point the model does not
 /// than to miss one it does (3 to 2): a block sticking out past the model
 /// is more noticeable than one a little short of it.
@@ -107,10 +133,18 @@ const MOST_MISSES: u32 = 10;
 /// used only where each side it leaves empty faces an open cell: that is
 /// the edge of the surface being trimmed, not a pit dug against a wall.
 pub fn best_form(wanted: u64, open: impl Fn(usize) -> bool) -> Option<Form> {
+    best_form_with(wanted, open, false)
+}
+
+/// [`best_form`], with the slabs among the choices where `slabs` says so:
+/// for a surface that lies nearly flat across the cell, part of the way up
+/// it. A wedge or one of its kin wins where it fits as well.
+pub fn best_form_with(wanted: u64, open: impl Fn(usize) -> bool, slabs: bool) -> Option<Form> {
     let cost = |filled: u64| OVERSHOOT * (filled & !wanted).count_ones() + UNDERSHOOT * (wanted & !filled).count_ones();
     let plain = cost(u64::MAX);
     let fits = |f: &&Form| (0..6).all(|side| f.open & (1 << side) == 0 || open(side));
-    let (wrong, form) = forms().iter().filter(|f| f.shape != Shape::Cube).filter(fits).map(|f| (cost(f.samples), *f)).min_by_key(|(wrong, _)| *wrong)?;
+    let extra: &[Form] = if slabs { slab_forms() } else { &[] };
+    let (wrong, form) = forms().iter().filter(|f| f.shape != Shape::Cube).chain(extra).filter(fits).map(|f| (cost(f.samples), *f)).min_by_key(|(wrong, _)| *wrong)?;
     let misses = (form.samples ^ wanted).count_ones();
     // The misses must also be small next to what is being drawn: a tetra is no
     // stand-in for a speck.
@@ -207,6 +241,77 @@ pub fn bevel(air: u8, solid: impl Fn([i32; 3]) -> bool, step: u8) -> Option<u64>
         }
     }
     (!kept.is_empty()).then_some(mask)
+}
+
+/// The longest tread, in blocks, that slabs make a ramp of. A longer one is
+/// a deck, and stays flat.
+pub const LONGEST_TREAD: i32 = 8;
+
+/// The part of a whole block to keep where it lies on the tread of a
+/// shallow step: a tread two to [`LONGEST_TREAD`] blocks long, with the next
+/// step up at its back and a drop of one block at its front. The tread is
+/// made a ramp of slabs, a quarter of a block at a time: its blocks get
+/// thinner toward the edge, so the surface comes down to the next tread
+/// evenly instead of in one step. Treads one block long are left for
+/// [`bevel`] (a wedge fits those); the topmost one, with no step up behind
+/// it, stays flat, and so does anything longer.
+///
+/// `air` and `solid` are as for [`bevel`]. The face the tread looks out of
+/// is any of the six, so walls and undersides are ramped like decks. A
+/// block on two treads at once (the corner of a terrace) takes the thinner.
+/// None where the block stays whole.
+pub fn ramp(air: u8, solid: impl Fn([i32; 3]) -> bool) -> Option<u64> {
+    let mut least: Option<(i32, usize)> = None;
+    for (up, u) in SIDE_DIRS.iter().enumerate() {
+        if air >> up & 1 == 0 {
+            continue;
+        }
+        for (side, d) in SIDE_DIRS.iter().enumerate() {
+            if side / 2 == up / 2 {
+                continue;
+            }
+            let at = |along: i32, lift: i32| [0, 1, 2].map(|i| d[i] * along + u[i] * lift);
+            // Forward to the edge: how many blocks of the tread lie beyond this one.
+            let mut ahead = None;
+            for k in 1..LONGEST_TREAD + 1 {
+                if solid(at(k, 1)) {
+                    break;
+                }
+                if !solid(at(k, 0)) {
+                    // The drop is one block: the next tread is right there.
+                    if solid(at(k, -1)) {
+                        ahead = Some(k - 1);
+                    }
+                    break;
+                }
+            }
+            let Some(ahead) = ahead else { continue };
+            // Back to the step up.
+            let mut behind = None;
+            for k in 1..LONGEST_TREAD + 1 - ahead {
+                if !solid(at(-k, 0)) {
+                    break;
+                }
+                if solid(at(-k, 1)) {
+                    behind = Some(k - 1);
+                    break;
+                }
+            }
+            let Some(behind) = behind else { continue };
+            let length = ahead + behind + 1;
+            if length < 2 {
+                continue;
+            }
+            // The surface's height at the middle of the block, a whole block at the
+            // back and nothing at the edge, rounded up to a quarter.
+            let quarters = ((2 * ahead + 1) * 2 + length - 1) / length;
+            if quarters < 4 && least.is_none_or(|(q, _)| quarters < q) {
+                least = Some((quarters, up));
+            }
+        }
+    }
+    let (quarters, up) = least?;
+    Some(below_plane_at(SIDE_DIRS[up], quarters as f32 / 4.0 - 0.5))
 }
 
 /// How far the bevelling looks out from an edge to tell the outside of a thin
@@ -400,6 +505,8 @@ pub struct Smoothing {
     /// The edge of a slope that ends against a whole block is carried on
     /// through it (see [`continued`]).
     pub sharpen: bool,
+    /// The treads of shallow steps are made ramps of slabs (see [`ramp`]).
+    pub slabs: bool,
 }
 
 /// Whether a block's sample points are those of a slope: a wedge, corner,
@@ -616,7 +723,7 @@ pub fn smooth_stages(opts: &Smoothing) -> u32 {
     }
     // The open air, the bevels, the ends of rows and the inside corners;
     // the notches first with `inside`, the sharpening with `sharpen`.
-    4 + u32::from(opts.inside) + u32::from(opts.sharpen)
+    4 + u32::from(opts.inside) + u32::from(opts.sharpen) + u32::from(opts.slabs)
 }
 
 /// How many steps smoothing again from scratch goes through: the shaped
@@ -688,7 +795,7 @@ pub fn smooth_entity(
     samples: impl Fn(Block) -> Option<u64>,
     inside: bool,
 ) -> Vec<(Pos, Block)> {
-    smooth_entity_opts(entity, &Smoothing { step, inside, sharpen: false }, whole, reshape, samples)
+    smooth_entity_opts(entity, &Smoothing { step, inside, sharpen: false, slabs: false }, whole, reshape, samples)
 }
 
 /// [`smooth_entity`] with every option: with `sharpen`, after the edges of
@@ -785,9 +892,28 @@ fn smooth_sealed(
         outer_first(open, any, inside)
     };
     let mut planned: HashMap<Pos, Block> = HashMap::new();
+    // The treads of shallow steps first: a block that becomes a slab is not beveled.
+    let mut slabbed: HashSet<Pos> = HashSet::new();
+    if opts.slabs {
+        let t = Ticker::new(progress, &stopped, stage(), "Laying slabs on gentle slopes", total);
+        entity.for_each(|p, b| {
+            if !t.tick() || !whole(b) {
+                return;
+            }
+            let air = air_of(p);
+            if air == 0 {
+                return;
+            }
+            let form = ramp(air, |d| !entity.get(at(p, d)).is_air()).and_then(slab_form);
+            if let Some(new) = form.and_then(|f| reshape(b, &f)).filter(|n| *n != b) {
+                planned.insert(p, new);
+                slabbed.insert(p);
+            }
+        });
+    }
     let t = Ticker::new(progress, &stopped, stage(), "Bevelling the edges of steps", total);
     entity.for_each(|p, b| {
-        if !t.tick() || !whole(b) {
+        if !t.tick() || !whole(b) || slabbed.contains(&p) {
             return;
         }
         let air = air_of(p);
@@ -814,6 +940,9 @@ fn smooth_sealed(
         let t = Ticker::new(progress, &stopped, rows, format!("Cutting the ends of rows flush (round {round})"), total);
         entity.for_each(|p, b| {
             if !t.tick() {
+                return;
+            }
+            if slabbed.contains(&p) {
                 return;
             }
             let fresh = planned.contains_key(&p);
@@ -924,7 +1053,7 @@ pub fn resmooth_entity(
     inside: bool,
     unshape: impl Fn(Block) -> Option<Block>,
 ) -> Vec<(Pos, Block)> {
-    resmooth_entity_opts(entity, &Smoothing { step, inside, sharpen: false }, whole, reshape, samples, unshape)
+    resmooth_entity_opts(entity, &Smoothing { step, inside, sharpen: false, slabs: false }, whole, reshape, samples, unshape)
 }
 
 /// [`resmooth_entity`] with every option (see [`smooth_entity_opts`]). With
@@ -1080,6 +1209,21 @@ impl Shaper {
         out.set_orientation(0);
         Some(out).filter(|c| self.whole(*c))
     }
+
+    /// [`Shaper::unshape`], and the whole block of a slab as well: for
+    /// smoothing again from scratch a design whose smoothing laid slabs.
+    pub fn unshape_slabs_too(&self, b: Block) -> Option<Block> {
+        match self.kinds.get(&b.ty())? {
+            (base, Shape::Cube, slab, _) if *slab > 0 => {
+                let ty = *self.variants.get(&(*base, Shape::Cube, 0))?;
+                let mut out = b;
+                out.set_type(ty);
+                out.set_orientation(0);
+                Some(out).filter(|c| self.whole(*c))
+            }
+            _ => self.unshape(b),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1141,6 +1285,86 @@ mod tests {
             }
         }
         assert!(best_form(mask, |_| true).is_none(), "{:?}", best_form(mask, |_| true));
+    }
+
+    #[test]
+    fn slabs_come_a_quarter_a_half_and_three_quarters_thick_on_every_side() {
+        assert_eq!(slab_forms().len(), 18);
+        for up in 0..6 {
+            for quarters in 1..=3 {
+                let mask = below_plane_at(SIDE_DIRS[up], quarters as f32 / 4.0 - 0.5);
+                assert_eq!(mask.count_ones(), 16 * quarters);
+                let form = slab_form(mask).expect("a slab of that thickness on that side");
+                // It leaves the side it does not reach open, and only that one.
+                assert_eq!(form.open, 1 << up, "{form:?}");
+            }
+        }
+        // They are no choice unless asked for.
+        let half = below_plane_at([0, 1, 0], 0.0);
+        assert!(best_form(half, |_| true).is_none());
+        assert_eq!(best_form_with(half, |_| true, true).map(|f| (f.shape, f.slab > 0)), Some((Shape::Cube, true)));
+        // A slope of 45 degrees is a wedge still.
+        assert_eq!(best_form_with(below_plane([0, 1, 1]), |_| true, true).map(|f| f.shape), Some(Shape::Wedge));
+    }
+
+    /// Stairs going down toward +x: treads `run` blocks long, one block of rise.
+    fn stairs(run: i32) -> impl Fn([i32; 3]) -> bool {
+        move |d| d[1] <= -(d[0].div_euclid(run))
+    }
+
+    #[test]
+    fn the_tread_of_a_shallow_step_becomes_a_ramp_of_slabs() {
+        let quarters = |mask: Option<u64>| mask.map_or(4, |m| m.count_ones() / 16);
+        // Treads four long: a quarter of a block down at each block.
+        for (x, want) in [(0, 4), (1, 3), (2, 2), (3, 1)] {
+            let here = |d: [i32; 3]| stairs(4)([d[0] + x, d[1], d[2]]);
+            let mask = ramp(1 << TOP, here);
+            assert_eq!(quarters(mask), want, "block {x} of the tread");
+            if let Some(mask) = mask {
+                assert_eq!(mask, below_plane_at([0, 1, 0], want as f32 / 4.0 - 0.5));
+            }
+        }
+        // Two long: three quarters and one.
+        let two = |x: i32| quarters(ramp(1 << TOP, |d| stairs(2)([d[0] + x, d[1], d[2]])));
+        assert_eq!((two(0), two(1)), (3, 1));
+        // One long is a wedge's business; a deck with a drop at its end and no
+        // step up behind it stays flat; so does a tread longer than the longest.
+        assert_eq!(ramp(1 << TOP | 1 << RIGHT, stairs(1)), None);
+        assert_eq!(ramp(1 << TOP, |d| (d[0] <= 1 && d[1] <= 0) || d[1] <= -1), None);
+        assert_eq!(ramp(1 << TOP, |d| stairs(LONGEST_TREAD + 1)([d[0] + LONGEST_TREAD, d[1], d[2]])), None);
+        // A drop of two blocks is a wall, not a slope.
+        assert_eq!(ramp(1 << TOP, |d| d[1] <= -2 * ((d[0] + 1).div_euclid(2))), None);
+    }
+
+    #[test]
+    fn smoothing_with_slabs_ramps_the_treads_and_leaves_the_rest_as_it_was() {
+        let mut e = Entity::new();
+        let cube = Block::new(5, 0, false);
+        for x in -12i32..12 {
+            for z in 0..3 {
+                for y in -8..=-(x.div_euclid(4)) {
+                    e.set(Pos::new(x, y, z), cube);
+                }
+            }
+        }
+        let slab = |b: Block, f: &Form| if f.slab > 0 { Some(Block::new(20 + u16::from(f.slab), f.orientation, false)) } else { reshape_test(b, f) };
+        let samples = |b: Block| if (21..=23).contains(&b.ty()) { Some(samples_of(Shape::Cube, (b.ty() - 20) as u8, b.orientation())) } else { samples_test(b) };
+        let off = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: false, slabs: false }, |b| b.ty() == 5, slab, samples);
+        assert!(off.iter().all(|(_, b)| !(21..=23).contains(&b.ty())), "no slab unless asked for");
+        let on = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: false, slabs: true }, |b| b.ty() == 5, slab, samples);
+        // The tread at y = 0 is x = 0..=3: whole, three quarters, a half, a quarter.
+        let at = |x: i32| on.iter().find(|(p, _)| *p == Pos::new(x, 0, 1)).map(|(_, b)| samples(*b).unwrap().count_ones() / 16);
+        assert_eq!([at(0), at(1), at(2), at(3)], [None, Some(3), Some(2), Some(1)], "{on:?}");
+        // The edge block is a slab, not the wedge it would have been.
+        assert!(on.iter().all(|(p, b)| p.z != 1 || p.y > 2 || p.y < -2 || (21..=23).contains(&b.ty())), "{on:?}");
+        // A second pass finds nothing more to do.
+        let mut after = Entity::new();
+        e.for_each(|p, b| after.set(p, b));
+        for (p, b) in &on {
+            after.set(*p, *b);
+        }
+        let again = smooth_entity_opts(&after, &Smoothing { step: 1, inside: false, sharpen: false, slabs: true }, |b| b.ty() == 5, slab, samples);
+        assert!(again.is_empty(), "{again:?}");
     }
 
     #[test]
@@ -1269,9 +1493,9 @@ mod tests {
         }
         let wedge = best_form(below_plane([0, 1, 1]), |_| true).unwrap();
         e.set(Pos::new(0, 2, 2), reshape_test(cube, &wedge).unwrap());
-        let plain = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: false }, |b| b.ty() == 5, reshape_test, samples_test);
+        let plain = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: false, slabs: false }, |b| b.ty() == 5, reshape_test, samples_test);
         assert!(plain.is_empty(), "{plain:?}");
-        let sharp = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: true }, |b| b.ty() == 5, reshape_test, samples_test);
+        let sharp = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: true, slabs: false }, |b| b.ty() == 5, reshape_test, samples_test);
         // The whole edge, to the box's far end, in one pass, and nothing else.
         let mut expected: Vec<(Pos, Block)> = (1..=8).map(|x| (Pos::new(x, 2, 2), reshape_test(cube, &wedge).unwrap())).collect();
         expected.sort_by_key(|(p, _)| (p.z, p.y, p.x));
@@ -1279,7 +1503,7 @@ mod tests {
         // Smoothing again from scratch takes the hand-placed wedge back to a whole
         // block first, so there is no slope to carry on.
         let unshape = |b: Block| (b.ty() != 5 && b.ty() != 0).then(|| cube);
-        let again = resmooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: true }, |b| b.ty() == 5, reshape_test, samples_test, unshape);
+        let again = resmooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: true, slabs: false }, |b| b.ty() == 5, reshape_test, samples_test, unshape);
         assert_eq!(again, vec![(Pos::new(0, 2, 2), cube)]);
     }
 
@@ -1300,10 +1524,10 @@ mod tests {
             }
         }
         let tip = Pos::new(0, 0, 0);
-        let plain = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: false }, |b| b.ty() == 5, reshape_test, samples_test);
+        let plain = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: false, slabs: false }, |b| b.ty() == 5, reshape_test, samples_test);
         assert!(plain.iter().all(|(p, _)| *p != tip));
         assert!(plain.iter().any(|(p, b)| *p == Pos::new(-1, 0, 0) && b.ty() == 6));
-        let sharp = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: true }, |b| b.ty() == 5, reshape_test, samples_test);
+        let sharp = smooth_entity_opts(&e, &Smoothing { step: 1, inside: false, sharpen: true, slabs: false }, |b| b.ty() == 5, reshape_test, samples_test);
         let at_tip = sharp.iter().find(|(p, _)| *p == tip).map(|(_, b)| *b).expect("the tip is shaped");
         assert_eq!(at_tip.ty(), 9, "a tetra");
         for (a, b) in [(TOP, RIGHT), (TOP, FRONT), (FRONT, RIGHT)] {
@@ -1503,7 +1727,7 @@ mod tests {
                 }
             }
         }
-        let opts = Smoothing { step: 1, inside: false, sharpen: false };
+        let opts = Smoothing { step: 1, inside: false, sharpen: false, slabs: false };
         let seen = std::cell::RefCell::new(Vec::new());
         let watch = |stage: Stage, what: &str, done: u64, total: u64| {
             seen.borrow_mut().push((stage, what.to_string(), done, total));

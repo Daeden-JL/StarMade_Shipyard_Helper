@@ -157,6 +157,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/import/formats", get(import_formats))
         .route("/api/designs/import", post(import_model))
         .route("/api/designs/import-job", post(import_job))
+        .route("/api/designs/import-preview", post(import_preview))
         .route("/api/designs/{id}/piece-job", post(piece_job))
         .route("/api/designs/{id}/piece-blueprint", post(piece_blueprint))
         .route("/api/designs/{id}/source", post(read_source))
@@ -170,6 +171,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/designs/{id}/relocate-core", post(relocate_core))
         .route("/api/designs/{id}/convert", post(convert_design))
         .route("/api/designs/{id}/smooth", post(smooth_design))
+        .route("/api/designs/{id}/scale-job", post(scale_job))
         .route("/api/jobs/{job}", get(job_status))
         .route("/api/jobs/{job}/stop", post(stop_job))
         .route("/api/designs/{id}/move-rail", post(move_rail))
@@ -445,20 +447,100 @@ async fn smooth_design(
     .await
 }
 
+/// What size to make a scaled copy: `num / den` of the design's.
+#[derive(Deserialize)]
+struct ScaleParams {
+    num: u32,
+    den: u32,
+}
+
+/// Starts making a copy of a design at another size, as a new design, in the
+/// background; follow it at `/api/jobs/<job>`, which names the new design
+/// once it is done. Only the main entity is scaled: docked entities are
+/// left out, and so are links.
+async fn scale_job(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>, Query(params): Query<ScaleParams>) -> Result<Json<yard_core::api::JobStarted>, ApiError> {
+    blocking(move || {
+        let (name, entity, entity_type, docked) =
+            state.sessions.read(&state.store, &id, |bp| (bp.name.clone(), bp.root.entity.clone(), bp.root.header.entity_type, bp.root.children.len()))?;
+        let key = format!("scale {}", Store::new_id());
+        let (job_id, job) = state.jobs.start(&key, "Getting ready").map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
+        let worker = state.clone();
+        std::thread::Builder::new()
+            .name("scaling".into())
+            .spawn(move || {
+                use yard_core::api::JobState;
+                let state = &worker;
+                let started = std::time::Instant::now();
+                let progress = |done: u64, total: u64| job.report(1, 2, "Cutting the blocks at the new size", done, total);
+                let scaled = match yard_core::scale::scale_entity(&entity, params.num, params.den, &state.shaper, yard_import::MAX_BLOCKS as u64, progress) {
+                    Ok(scaled) => scaled,
+                    Err(why) if why == yard_core::scale::STOPPED => return job.finish(JobState::Stopped, why, None, 0, 0),
+                    Err(why) => return job.finish(JobState::Failed, why, None, 0, 0),
+                };
+                job.report(2, 2, "Saving the design", 0, 0);
+                let size = if params.den == 1 { format!("x{}", params.num) } else { format!("{} of {}", params.num, params.den) };
+                let new_name = free_name(&game_name(&format!("{name} {size}")), |n| state.store.has_name(n));
+                let mut bp = yard_core::Blueprint::new_ship(&new_name, &state.game_version);
+                let station = matches!(yard_core::convert::Kind::of_entity_type(entity_type), Some(yard_core::convert::Kind::Station));
+                bp.root.entity = scaled.entity;
+                if station {
+                    // Made as a ship round a core, then the core taken out.
+                    bp.root.entity.set(yard_core::Pos::new(0, 0, 0), yard_core::Block::new(yard_core::catalog::Catalog::CORE, 0, false));
+                }
+                let mut header = bp.root.header.clone();
+                header.refresh(&bp.root.entity);
+                bp.root.header = header;
+                if station {
+                    if let Err(why) = yard_core::convert::convert(&mut bp, yard_core::convert::Kind::Station) {
+                        return job.finish(JobState::Failed, why, None, 0, 0);
+                    }
+                }
+                let new_id = Store::new_id();
+                let saved = bp.to_sment().map_err(|e| e.to_string()).and_then(|bytes| {
+                    let summary = Summary::of(&new_id, &bp, &state.catalog, unix_now());
+                    state.store.save(summary, &bytes).map_err(|e| format!("{e:#}"))
+                });
+                let summary = match saved {
+                    Ok(summary) => summary,
+                    Err(e) => {
+                        tracing::error!("saving a scaled design: {e}");
+                        return job.finish(JobState::Failed, "The design could not be saved.", None, 0, 0);
+                    }
+                };
+                tracing::info!("scaled design {id} by {}/{} as design {new_id} ({} blocks) in {:.1} s", params.num, params.den, summary.blocks, started.elapsed().as_secs_f64());
+                let mut notes = vec![format!("Made \"{new_name}\": {} blocks, {} of them wedges, corner pieces and the like.", scaled.blocks, scaled.shaped)];
+                if scaled.other > 0 {
+                    notes.push(format!("{} blocks that are not hull were carried over as they were; links were not.", scaled.other));
+                }
+                if docked > 0 {
+                    notes.push("Docked entities were left out.".into());
+                }
+                job.made(&new_id);
+                job.finish(JobState::Done, notes.join(" "), None, 0, 0);
+            })
+            .map_err(|e| {
+                tracing::error!("cannot start a scaling thread: {e}");
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "The server could not start the work.".into())
+            })?;
+        Ok(Json(yard_core::api::JobStarted { job: job_id }))
+    })
+    .await
+}
+
 /// The smoothing pass itself, on its own thread: planned on a copy of the
 /// entity, then written as one step if the design has not moved on.
 fn run_smoothing(state: &AppState, id: &str, request: &yard_core::api::SmoothRequest, entity: &yard_core::Entity, job: &crate::jobs::Job) {
     use yard_core::api::JobState;
     use yard_core::edit::{Op, When};
     let started = std::time::Instant::now();
-    let opts = yard_core::smooth::Smoothing { step: request.step, inside: request.inside, sharpen: request.sharpen };
+    let opts = yard_core::smooth::Smoothing { step: request.step, inside: request.inside, sharpen: request.sharpen, slabs: request.slabs };
     let shaper = &state.shaper;
     // The pass's own steps, then writing the blocks.
     let stages = 1 + if request.again { yard_core::smooth::resmooth_stages(&opts) } else { yard_core::smooth::smooth_stages(&opts) };
     let progress = |stage: yard_core::smooth::Stage, what: &str, done: u64, total: u64| job.report(stage.number, stages, what, done, total);
     let (whole, reshape, samples) = (|b| shaper.whole(b), |b, f: &yard_core::smooth::Form| shaper.reshape(b, f), |b| shaper.samples(b));
     let planned = if request.again {
-        yard_core::smooth::resmooth_entity_progress(entity, &opts, whole, reshape, samples, |b| shaper.unshape(b), &progress)
+        yard_core::smooth::resmooth_entity_progress(entity, &opts, whole, reshape, samples, |b| if request.slabs { shaper.unshape_slabs_too(b) } else { shaper.unshape(b) }, &progress)
     } else {
         yard_core::smooth::smooth_entity_progress(entity, &opts, whole, reshape, samples, &progress)
     };
@@ -488,7 +570,7 @@ fn run_smoothing(state: &AppState, id: &str, request: &yard_core::api::SmoothReq
             let message = if request.again {
                 format!("Smoothed again from scratch: {count} blocks changed. Undo takes it back.")
             } else {
-                format!("Smoothed {count} blocks into wedges, corner pieces and heptas. Press again for another pass; Undo takes this one back.")
+                format!("Smoothed {count} blocks into wedges, corner pieces{}. Press again for another pass; Undo takes this one back.", if request.slabs { ", heptas and slabs" } else { " and heptas" })
             };
             job.finish(JobState::Done, message, Some(done.rev), done.undo, done.redo);
         }
@@ -781,9 +863,20 @@ struct ImportParams {
     station: bool,
     #[serde(default)]
     smooth: bool,
+    /// Which block shapes to build with: "cubes" (or nothing) for whole
+    /// blocks only, "slopes" for wedges, corners, tetras and heptas too,
+    /// "slabs" for those and slabs.
+    #[serde(default)]
+    shapes: String,
     /// The step height smoothing bevels, in blocks.
     #[serde(default = "default_step")]
     step: u8,
+    /// Lay nearly flat faces flat before cutting.
+    #[serde(default = "yes")]
+    straighten: bool,
+    /// Make the turrets the file names docked entities.
+    #[serde(default = "yes")]
+    turrets: bool,
 }
 
 fn default_step() -> u8 {
@@ -843,8 +936,37 @@ async fn import_job(State(state): State<Arc<AppState>>, Query(params): Query<Imp
     Ok(Json(yard_core::api::JobStarted { job: job_id }))
 }
 
+/// The longest side a preview is cut at, in blocks: enough to show the
+/// shapes, and quick enough to make again at every change of a setting.
+const PREVIEW_LONGEST: u32 = 192;
+
+/// What a 3D model would become with these settings, as a blueprint file
+/// that is not saved anywhere: for the import dialog to show. A ship longer
+/// than [`PREVIEW_LONGEST`] is shown at that length; the header
+/// `x-yard-preview-longest` says the length it was cut at. Turrets stay part
+/// of the hull, and a station is shown as the ship it is made from.
+async fn import_preview(State(state): State<Arc<AppState>>, Query(params): Query<ImportParams>, body: Bytes) -> Result<Response, ApiError> {
+    if body.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "The upload was empty.".into()));
+    }
+    blocking(move || {
+        let mut choices = import_choices(&params);
+        choices.longest = choices.longest.min(PREVIEW_LONGEST);
+        choices.turrets = false;
+        let (bp, _) = crate::importer::ship_from_model(&state.catalog, &state.shaper, &state.hull_palette, &state.game_version, "Preview", &params.name, &body, &choices, &|_, _| true)
+            .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        let bytes = bp.to_sment().map_err(|e| {
+            tracing::error!("packing a preview: {e}");
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "The preview could not be made.".into())
+        })?;
+        Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::HeaderName::from_static("x-yard-preview-longest"), choices.longest.to_string())], bytes).into_response())
+    })
+    .await
+}
+
 /// What the import dialog chose, as the importer takes it.
 fn import_choices(params: &ImportParams) -> crate::importer::Choices {
+    let shaped = matches!(params.shapes.as_str(), "slopes" | "slabs");
     crate::importer::Choices {
         longest: params.longest,
         solid: params.solid,
@@ -856,8 +978,13 @@ fn import_choices(params: &ImportParams) -> crate::importer::Choices {
         },
         turn: params.turn,
         mirror: params.mirror,
-        smooth: params.smooth,
+        smooth: params.smooth || shaped,
         step: params.step.min(yard_core::smooth::MOST_STEP),
+        slabs: params.shapes == "slabs",
+        finish: shaped,
+        straighten: params.straighten,
+        // A station's turrets are not made here: it is built as a ship and converted.
+        turrets: params.turrets && !params.station,
     }
 }
 
@@ -886,7 +1013,7 @@ async fn piece_job(
             let stages = crate::importer::STEPS;
             let step = |n: u32, what: &str| job.report(n, stages, what, 0, 0);
             let state = &worker;
-            let made = crate::importer::piece_from_model(&state.catalog, &state.hull_palette, &state.game_version, "Piece", &params.name, &body, &import_choices(&params), &step);
+            let made = crate::importer::piece_from_model(&state.catalog, &state.shaper, &state.hull_palette, &state.game_version, "Piece", &params.name, &body, &import_choices(&params), &step);
             match made {
                 Ok((piece, notes)) => {
                     let blocks = piece.root.entity.block_count();
@@ -1176,7 +1303,7 @@ fn import_now(state: &AppState, params: &ImportParams, body: &[u8], step: &dyn F
     let wanted = Some(game_name(stem)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Imported model".into());
     let name = free_name(&wanted, |n| state.store.has_name(n));
     let choices = import_choices(params);
-    let made = crate::importer::ship_from_model(&state.catalog, &state.hull_palette, &state.game_version, &name, &params.name, body, &choices, step);
+    let made = crate::importer::ship_from_model(&state.catalog, &state.shaper, &state.hull_palette, &state.game_version, &name, &params.name, body, &choices, step);
     let (mut bp, mut notes) = match made {
         Err(why) if why == crate::importer::STOPPED => return Err(stopped()),
         other => other.map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?,
@@ -2205,15 +2332,198 @@ mod tests {
         };
         let plain = import("/api/designs/import?name=Ramp.obj&longest=12&solid=true&up=y").await;
         assert!(plain.summary.top_types.iter().all(|t| t.name == "Grey Basic Armor" || t.name == "Ship Core"), "{:?}", plain.summary.top_types);
-        assert!(!plain.notes.iter().any(|n| n.contains("Smoothed")));
+        assert!(!plain.notes.iter().any(|n| n.contains("Shaped")));
         let smooth = import("/api/designs/import?name=Ramp.obj&longest=12&solid=true&up=y&smooth=true").await;
         let names: Vec<&str> = smooth.summary.top_types.iter().map(|t| t.name.as_str()).collect();
         assert!(names.iter().any(|n| n.contains("Wedge")), "{names:?}");
         assert!(!names.iter().any(|n| n.contains("1/4") || n.contains("1/2") || n.contains("3/4")), "slabs in {names:?}");
-        assert!(smooth.notes.iter().any(|n| n.contains("Smoothed")), "{:?}", smooth.notes);
+        assert!(smooth.notes.iter().any(|n| n.contains("Shaped")), "{:?}", smooth.notes);
         // The slope's blocks are still in the right place: the design reads back.
         let (bp, _) = download(&app, &smooth.summary.id).await;
         assert_eq!(bp.root.entity.get(yard_core::Pos::new(0, 0, 0)).ty(), 1);
+    }
+
+    /// A box as OBJ lines, named as an object; `from` is how many points the file has so far.
+    fn obj_box(name: &str, low: [f32; 3], high: [f32; 3], from: usize) -> String {
+        let mut out = format!("o {name}\n");
+        for i in 0..8 {
+            let at = [0, 1, 2].map(|k| if i >> k & 1 == 1 { high[k] } else { low[k] });
+            out += &format!("v {} {} {}\n", at[0], at[1], at[2]);
+        }
+        for side in [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]] {
+            out += &format!("f {} {} {} {}\n", side[0] + from + 1, side[1] + from + 1, side[2] + from + 1, side[3] + from + 1);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_turret_the_file_names_is_docked_with_its_barrel_docked_to_it() {
+        let Some((app, _state, _cleanup)) = test_app("turrets").await else { return };
+        // A hull 40 long, a turret sunk a little into its top with a hood out over
+        // its front, and a barrel out of the turret's front under the hood.
+        let obj = obj_box("hull", [0.0, 0.0, 0.0], [20.0, 8.0, 40.0], 0)
+            + &obj_box("turret_top", [5.0, 7.0, 10.0], [15.0, 14.0, 20.0], 8)
+            + &obj_box("turret_top", [5.0, 12.0, 20.0], [15.0, 14.0, 24.0], 16)
+            + &obj_box("turret_top_barrel", [8.0, 9.0, 18.0], [12.0, 12.0, 30.0], 24);
+        let import = |uri: &'static str| {
+            let app = app.clone();
+            let request = Request::builder().method("POST").uri(uri.to_string()).body(Body::from(obj.clone().into_bytes())).unwrap();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<yard_core::api::ImportResult>(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+            }
+        };
+        let whole = import("/api/designs/import?name=Gunboat.obj&longest=40&solid=true&up=y&turrets=false").await;
+        assert_eq!(whole.summary.entities.len(), 1);
+        let split = import("/api/designs/import?name=Gunboat.obj&longest=40&solid=true&up=y").await;
+        let paths: Vec<&str> = split.summary.entities.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["", "ATTACHED_0", "ATTACHED_0/ATTACHED_0"], "{:?}", split.notes);
+        assert!(split.notes.iter().any(|n| n.contains("Found 1 turret")), "{:?}", split.notes);
+        // Nothing went missing but the cells the two dockers and cores took, and
+        // what of the turret lay in the way of the barrel's lift; two turret axes came in.
+        let gone = whole.summary.blocks as i64 - split.summary.blocks as i64;
+        assert!(split.notes.iter().any(|n| n.contains("out of the way of their barrels")), "{:?}", split.notes);
+        assert!((1..=120).contains(&gone), "{gone} blocks gone");
+        let (bp, _) = download(&app, &split.summary.id).await;
+        let docks = bp.docks();
+        // The turret stands on the hull and turns about the upright; the barrel tilts about the direction across.
+        assert_eq!(docks["ATTACHED_0"].docker.pos, yard_core::Pos::new(0, -1, 0));
+        assert_eq!(docks["ATTACHED_0/ATTACHED_0"].docker.pos.y, 0);
+        assert_eq!(docks["ATTACHED_0/ATTACHED_0"].docker.pos.z, 0);
+        // The turret is ten wide and turns about its middle.
+        let turret = &split.summary.entities[1];
+        let (min, max) = (turret.min.expect("it has blocks"), turret.max.expect("it has blocks"));
+        assert!((min[0] + max[0]).abs() <= 2 && (min[2] + max[2]).abs() <= 5, "{min:?} to {max:?}");
+        // The barrel lifts clear of the turret: turned about its axis by any
+        // angle up to sixty degrees, no block of it is where the turret has one.
+        let (body, barrel) = (&bp.entity("ATTACHED_0").unwrap().entity, &bp.entity("ATTACHED_0/ATTACHED_0").unwrap().entity);
+        let dock = &docks["ATTACHED_0/ATTACHED_0"];
+        let rail = dock.rail.pos;
+        assert!(!body.get(rail).is_air(), "no rail at {rail:?}");
+        // The barrel's docker lies beside the rail, on one side of it or the other along x.
+        let hits_from = |side: i32| {
+            let mut hits = Vec::new();
+            barrel.for_each(|p, _| {
+                let (y, z) = (f64::from(p.y - dock.docker.pos.y), f64::from(p.z - dock.docker.pos.z));
+                for degrees in (0..=60).step_by(5) {
+                    let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+                    // Lifting: what points along z rises along y.
+                    let at = yard_core::Pos::new(p.x - dock.docker.pos.x + rail.x + side, rail.y + (y * cos + z * sin).round() as i32, rail.z + (z * cos - y * sin).round() as i32);
+                    if !body.get(at).is_air() {
+                        hits.push((p, degrees, at));
+                    }
+                }
+            });
+            hits
+        };
+        let hits = [hits_from(-1), hits_from(1)].into_iter().min_by_key(Vec::len).unwrap();
+        assert!(hits.is_empty(), "{} hits, first {:?}", hits.len(), hits.first());
+    }
+
+
+    #[tokio::test]
+    async fn a_diagonal_wall_is_imported_as_heptas_and_tetras() {
+        let Some((app, state, _cleanup)) = test_app("diag").await else { return };
+        // A corner of a cube cut off: three faces along the grid and one across all three axes.
+        let obj = "v 0 0 0\nv 12 0 0\nv 0 12 0\nv 0 0 12\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        for (shapes, shaped) in [("cubes", false), ("", false), ("slopes", true), ("slabs", true)] {
+            let request = Request::builder().method("POST").uri(format!("/api/designs/import?name=Diag.obj&longest=12&solid=true&up=y&shapes={shapes}")).body(Body::from(obj.as_bytes().to_vec())).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let made = serde_json::from_slice::<yard_core::api::ImportResult>(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            let (bp, _) = download(&app, &made.summary.id).await;
+            let entity = &bp.root.entity;
+            let low = entity.bounds().unwrap().min;
+            // Counting the layers out from the corner: whole blocks up to the
+            // tenth, then a layer of heptas and a layer of tetras, flush with
+            // the wall, its three tips included.
+            use yard_core::catalog::Shape;
+            let mut wrong = Vec::new();
+            let mut count = 0;
+            entity.for_each(|p, block| {
+                count += 1;
+                let layer = p.x - low.x + p.y - low.y + p.z - low.z;
+                let kind = state.catalog.get(block.ty()).map(|d| (d.shape, d.slab));
+                let want = match (shaped, layer) {
+                    (true, 10) => Shape::Hepta,
+                    (true, 11) => Shape::Tetra,
+                    _ => Shape::Cube,
+                };
+                if block.ty() != yard_core::edit::CORE_TYPE && kind != Some((want, 0)) {
+                    wrong.push((p, layer, kind));
+                }
+            });
+            assert!(wrong.is_empty(), "shapes={shapes}: {wrong:?}");
+            // Plain, the outermost layer is only the blocks the model's edges pass
+            // through; shaped, it is a tetra in every notch of the layer of heptas.
+            assert_eq!(count, 220 + 66 + if shaped { 78 } else { 33 }, "shapes={shapes}");
+            assert_eq!(made.notes.iter().any(|n| n.contains("Shaped")), shaped, "{:?}", made.notes);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preview_is_the_ship_the_settings_would_make_and_saves_nothing() {
+        let Some((app, state, _cleanup)) = test_app("preview").await else { return };
+        let obj = "v 0 0 0\nv 12 0 0\nv 0 12 0\nv 0 0 12\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        let preview = |query: &'static str| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder().method("POST").uri(format!("/api/designs/import-preview?name=Diag.obj&solid=true&up=y&{query}")).body(Body::from(obj.as_bytes().to_vec())).unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let longest: u32 = response.headers().get("x-yard-preview-longest").unwrap().to_str().unwrap().parse().unwrap();
+                (Blueprint::from_sment(&response.into_body().collect().await.unwrap().to_bytes()).unwrap(), longest)
+            }
+        };
+        let (cubes, longest) = preview("longest=12&shapes=cubes").await;
+        assert_eq!((cubes.root.entity.block_count(), longest), (319, 12));
+        let shaped = |bp: &Blueprint| {
+            let mut n = 0;
+            bp.root.entity.for_each(|_, b| n += usize::from(state.shaper.samples(b).is_some_and(|s| s != u64::MAX)));
+            n
+        };
+        assert_eq!(shaped(&cubes), 0);
+        let (slopes, _) = preview("longest=12&shapes=slopes").await;
+        assert_eq!(shaped(&slopes), 66 + 78);
+        // A ship too long to show whole is shown shorter, and says so.
+        let (small, longest) = preview("longest=4000&shapes=cubes").await;
+        assert_eq!(longest, 192);
+        let size = small.root.entity.bounds().unwrap();
+        assert_eq!(size.max.x - size.min.x + 1, 192);
+        assert!(state.store.list().is_empty(), "a preview is not a design");
+    }
+
+    #[tokio::test]
+    async fn a_design_is_scaled_into_a_new_one() {
+        let Some((app, _state, _cleanup)) = test_app("scale").await else { return };
+        let obj = obj_box("hull", [0.0, 0.0, 0.0], [8.0, 8.0, 8.0], 0);
+        let request = Request::builder().method("POST").uri("/api/designs/import?name=Cube.obj&longest=8&solid=true&up=y").body(Body::from(obj.into_bytes())).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let cube = serde_json::from_slice::<yard_core::api::ImportResult>(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(cube.summary.blocks, 512);
+        // Halved, the cube is four across where it lay on even cells and five where it did not.
+        for (num, den, blocks) in [(2, 1, 4096..=4096), (1, 2, 64..=125)] {
+            let (status, _, body) = send(&app, "POST", &format!("/api/designs/{}/scale-job?num={num}&den={den}", cube.summary.id), None).await;
+            assert_eq!(status, StatusCode::OK);
+            let job = serde_json::from_slice::<yard_core::api::JobStarted>(&body).unwrap().job;
+            let mut made = None;
+            for _ in 0..200 {
+                let (_, _, body) = send(&app, "GET", &format!("/api/jobs/{job}"), None).await;
+                let status: yard_core::api::JobStatus = serde_json::from_slice(&body).unwrap();
+                if status.state != yard_core::api::JobState::Running {
+                    assert_eq!(status.state, yard_core::api::JobState::Done, "{}", status.message);
+                    made = status.design;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let (bp, _) = download(&app, &made.expect("a design was made")).await;
+            assert!(blocks.contains(&bp.root.entity.block_count()), "{} blocks at {num}/{den}", bp.root.entity.block_count());
+            assert_eq!(bp.root.entity.get(yard_core::Pos::new(0, 0, 0)).ty(), 1);
+        }
+        let (status, _, _) = send(&app, "POST", &format!("/api/designs/{}/scale-job?num=9&den=1", cube.summary.id), None).await;
+        assert_eq!(status, StatusCode::OK, "the size is refused by the job, not the request");
     }
 
     #[tokio::test]

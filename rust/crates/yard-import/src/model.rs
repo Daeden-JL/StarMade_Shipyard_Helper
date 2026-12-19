@@ -118,8 +118,22 @@ pub struct Model {
     pub up: Up,
     /// Things the player should know about how the file was read.
     pub notes: Vec<String>,
+    /// The objects the file is made of, where the format names them, in the
+    /// order of their triangles: each runs from its first triangle to the
+    /// next part's. Triangles before the first part belong to none.
+    pub parts: Vec<Part>,
     skipped: usize,
     texture_names: Vec<String>,
+}
+
+/// A named object of a file: a run of the model's triangles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// What the file calls it: the object's or group's name and its
+    /// material's, whichever the format has.
+    pub name: String,
+    /// The index of its first triangle.
+    pub first: usize,
 }
 
 /// One corner of a face as a reader hands it over.
@@ -156,7 +170,22 @@ impl Model {
     }
 
     pub(crate) fn new(format: &'static str, up: Up) -> Model {
-        Model { format, triangles: Vec::new(), textures: Vec::new(), blocks: None, up, notes: Vec::new(), skipped: 0, texture_names: Vec::new() }
+        Model { format, triangles: Vec::new(), textures: Vec::new(), blocks: None, up, notes: Vec::new(), parts: Vec::new(), skipped: 0, texture_names: Vec::new() }
+    }
+
+    /// Says that the triangles added from here on belong to an object of
+    /// this name. A part that got no triangles is forgotten.
+    pub(crate) fn part(&mut self, name: &str) {
+        let first = self.triangles.len();
+        if self.parts.last().is_some_and(|p| p.first == first) {
+            self.parts.pop();
+        }
+        self.parts.push(Part { name: name.trim().to_string(), first });
+    }
+
+    /// The triangles of each part, as ranges of indexes.
+    pub fn part_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        (0..self.parts.len()).map(|i| self.parts[i].first..self.parts.get(i + 1).map_or(self.triangles.len(), |next| next.first)).collect()
     }
 
     pub(crate) fn note(&mut self, note: impl Into<String>) {

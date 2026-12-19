@@ -207,16 +207,47 @@ pub struct ImportChoices {
     pub step: u8,
     /// Make a station of it instead of a ship.
     pub station: bool,
+    /// Lay nearly flat faces flat before cutting.
+    pub straighten: bool,
+    /// Make the turrets the file names docked entities.
+    pub turrets: bool,
+    /// The block shapes to build with: "cubes", "slopes" (wedges, corners,
+    /// tetras and heptas too) or "slabs" (those and slabs).
+    pub shapes: String,
+}
+
+impl ImportChoices {
+    /// The choices as the server reads them from an address.
+    fn query(&self) -> String {
+        format!(
+            "longest={}&solid={}&shell={}&up={}&turn={}&mirror={}&smooth={}&step={}&station={}&straighten={}&turrets={}&shapes={}",
+            self.longest, self.solid, self.shell, self.up, self.turn, self.mirror, self.smooth, self.step, self.station, self.straighten, self.turrets, self.shapes
+        )
+    }
+}
+
+/// What a 3D model would become with these choices: a blueprint file that
+/// is saved nowhere, and the length it was cut at (a long ship is shown
+/// shorter).
+pub async fn import_preview(file_name: &str, bytes: &[u8], choices: &ImportChoices) -> Result<(Vec<u8>, u32), String> {
+    let name = js_sys::encode_uri_component(file_name);
+    let res = Request::post(&format!("/api/designs/import-preview?name={name}&{}", choices.query()))
+        .header("Content-Type", "application/octet-stream")
+        .body(js_sys::Uint8Array::from(bytes))
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(unreachable_server)?;
+    let res = check(res).await?;
+    let longest = res.headers().get("x-yard-preview-longest").and_then(|v| v.parse().ok()).unwrap_or(choices.longest);
+    Ok((res.binary().await.map_err(|e| e.to_string())?, longest))
 }
 
 /// Starts turning a 3D model file into a new design on the server; follow
 /// it with [`job_status`], which names the design once it is done.
 pub async fn start_import(file_name: &str, bytes: &[u8], choices: &ImportChoices) -> Result<yard_core::api::JobStarted, String> {
     let name = js_sys::encode_uri_component(file_name);
-    let uri = format!(
-        "/api/designs/import-job?name={name}&longest={}&solid={}&shell={}&up={}&turn={}&mirror={}&smooth={}&step={}&station={}",
-        choices.longest, choices.solid, choices.shell, choices.up, choices.turn, choices.mirror, choices.smooth, choices.step, choices.station
-    );
+    let uri = format!("/api/designs/import-job?name={name}&{}", choices.query());
     let res = Request::post(&uri)
         .header("Content-Type", "application/octet-stream")
         .body(js_sys::Uint8Array::from(bytes))
@@ -310,6 +341,13 @@ pub async fn start_smoothing(id: &str, request: &yard_core::api::SmoothRequest) 
     post_at_rev(&format!("/api/designs/{id}/smooth"), request).await
 }
 
+/// Starts making a copy of a design at `num / den` of its size, as a new
+/// design; follow it with [`job_status`], which names the design once it is done.
+pub async fn start_scaling(id: &str, num: u32, den: u32) -> Result<yard_core::api::JobStarted, String> {
+    let res = check(Request::post(&format!("/api/designs/{id}/scale-job?num={num}&den={den}")).send().await.map_err(unreachable_server)?).await?;
+    res.json().await.map_err(|e| e.to_string())
+}
+
 /// How a piece of work the server is doing is going.
 pub async fn job_status(job: &str) -> Result<yard_core::api::JobStatus, String> {
     let res = check(Request::get(&format!("/api/jobs/{job}")).send().await.map_err(unreachable_server)?).await?;
@@ -324,10 +362,7 @@ pub async fn stop_job(job: &str) -> Result<(), String> {
 /// Starts cutting a 3D model into a piece to place in the design; follow it with [`job_status`].
 pub async fn start_piece(id: &str, file_name: &str, bytes: &[u8], choices: &ImportChoices) -> Result<yard_core::api::JobStarted, String> {
     let name = js_sys::encode_uri_component(file_name);
-    let uri = format!(
-        "/api/designs/{id}/piece-job?name={name}&longest={}&solid={}&shell={}&up={}&turn={}&mirror={}&smooth={}&step={}",
-        choices.longest, choices.solid, choices.shell, choices.up, choices.turn, choices.mirror, choices.smooth, choices.step
-    );
+    let uri = format!("/api/designs/{id}/piece-job?name={name}&{}", choices.query());
     let res = Request::post(&uri)
         .header("Content-Type", "application/octet-stream")
         .body(js_sys::Uint8Array::from(bytes))

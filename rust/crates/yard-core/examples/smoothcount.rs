@@ -66,9 +66,9 @@ fn main() {
             Some(out).filter(|c| smoothable(*c))
         };
         let done = if fresh {
-            resmooth_entity_opts(&entity, &Smoothing { step, inside, sharpen }, smoothable, reshape, samples, unshape)
+            resmooth_entity_opts(&entity, &Smoothing { step, inside, sharpen, slabs: false }, smoothable, reshape, samples, unshape)
         } else {
-            smooth_entity_opts(&entity, &Smoothing { step, inside, sharpen }, smoothable, reshape, samples)
+            smooth_entity_opts(&entity, &Smoothing { step, inside, sharpen, slabs: false }, smoothable, reshape, samples)
         };
         let mut by_shape: BTreeMap<String, usize> = BTreeMap::new();
         for (p, b) in &done {

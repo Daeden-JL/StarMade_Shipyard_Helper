@@ -6,6 +6,7 @@ mod chat;
 mod gl;
 mod looks;
 mod panel;
+mod preview;
 mod work;
 
 use leptos::prelude::*;
@@ -228,7 +229,7 @@ fn App() -> impl IntoView {
                 ctx.cancel_relocation();
             }
             if tool != Tool::Stretch {
-                ctx.release_stretch();
+                ctx.release_stretch_saving();
             }
         }
         tool
@@ -236,8 +237,13 @@ fn App() -> impl IntoView {
     // The Stretch tool lets go of its block when another entity or design comes on screen.
     Effect::new(move |was: Option<(String, Option<String>)>| {
         let now = (ctx.entity_path.get(), ctx.current.with(|c| c.as_ref().map(|s| s.id.clone())));
-        if was.is_some_and(|was| was != now) {
-            ctx.release_stretch();
+        if let Some(was) = was.filter(|was| *was != now) {
+            // Another design replaces this one, and what was not saved with it; another entity of it keeps the changes.
+            if was.1 != now.1 {
+                ctx.discard_stretch();
+            } else {
+                ctx.release_stretch_saving();
+            }
         }
         now
     });
@@ -353,6 +359,10 @@ fn App() -> impl IntoView {
                     ctx.release_stretch();
                     true
                 }
+                "Enter" => {
+                    ctx.save_stretch();
+                    true
+                }
                 "KeyW" | "KeyA" | "KeyS" | "KeyD" | "KeyE" | "KeyQ" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "PageUp" | "PageDown" => {
                     ctx.nudge_stretch(&code);
                     true
@@ -432,6 +442,10 @@ fn App() -> impl IntoView {
     let (size, solid, up, quarter, mirror) = (RwSignal::new(64u32), RwSignal::new(true), RwSignal::new("auto".to_string()), RwSignal::new(0u8), RwSignal::new(false));
     let large = move || size.get() > 512;
     let shell = RwSignal::new(1u8);
+    let straighten = RwSignal::new(true);
+    let find_turrets = RwSignal::new(true);
+    // The block shapes to build with: "cubes", "slopes" or "slabs".
+    let shapes = RwSignal::new("cubes".to_string());
     let importing = RwSignal::new(false);
     let as_station = RwSignal::new(false);
     // The model goes into the design on screen rather than becoming a design of its own.
@@ -439,12 +453,12 @@ fn App() -> impl IntoView {
     let do_import = move || {
         let Some((name, bytes)) = import.get_untracked() else { return };
         if into.get_untracked() {
-            let choices = api::ImportChoices { longest: size.get_untracked(), solid: solid.get_untracked(), shell: shell.get_untracked(), up: up.get_untracked(), turn: quarter.get_untracked(), mirror: mirror.get_untracked(), smooth: false, step: 0, station: false };
+            let choices = api::ImportChoices { longest: size.get_untracked(), solid: solid.get_untracked(), shell: shell.get_untracked(), up: up.get_untracked(), turn: quarter.get_untracked(), mirror: mirror.get_untracked(), smooth: false, step: 1, station: false, straighten: straighten.get_untracked(), turrets: false, shapes: shapes.get_untracked() };
             import.set(None);
             ctx.add_piece(work::PieceFrom::Model { name, bytes, choices });
             return;
         }
-        let choices = api::ImportChoices { longest: size.get_untracked(), solid: solid.get_untracked(), shell: shell.get_untracked(), up: up.get_untracked(), turn: quarter.get_untracked(), mirror: mirror.get_untracked(), smooth: false, step: 0, station: as_station.get_untracked() };
+        let choices = api::ImportChoices { longest: size.get_untracked(), solid: solid.get_untracked(), shell: shell.get_untracked(), up: up.get_untracked(), turn: quarter.get_untracked(), mirror: mirror.get_untracked(), smooth: false, step: 1, station: as_station.get_untracked(), straighten: straighten.get_untracked(), turrets: find_turrets.get_untracked(), shapes: shapes.get_untracked() };
         importing.set(true);
         let station = choices.station;
         spawn_local(async move {
@@ -472,6 +486,68 @@ fn App() -> impl IntoView {
         });
     };
 
+
+    // The preview: what the model would become with the settings as they
+    // stand, made again a moment after any of them changes.
+    let preview_holder = NodeRef::<leptos::html::Div>::new();
+    let preview_note = RwSignal::new(String::new());
+    let preview_turn = StoredValue::new(0u32);
+    // The file, size and turning the view was last framed for: any other
+    // change of settings leaves the view where the player turned it.
+    let preview_framed = StoredValue::new(None::<(String, usize, u32, String, u8)>);
+    Effect::new(move |_| {
+        let Some(holder) = preview_holder.get() else { return };
+        match preview::canvas() {
+            Some(canvas) => {
+                let _ = holder.append_child(&canvas);
+                preview::redraw();
+            }
+            None => preview_note.set("This browser gives no second 3D view, so there is no preview.".into()),
+        }
+    });
+    Effect::new(move |_| {
+        let turn = preview_turn.get_value() + 1;
+        preview_turn.set_value(turn);
+        let Some(file) = import.with(|i| i.as_ref().map(|(name, bytes)| (name.clone(), bytes.len(), size.get(), up.get(), quarter.get()))) else {
+            preview::clear();
+            preview_framed.set_value(None);
+            return;
+        };
+        let choices = api::ImportChoices { longest: size.get(), solid: solid.get(), shell: shell.get(), up: up.get(), turn: quarter.get(), mirror: mirror.get(), smooth: false, step: 1, station: false, straighten: straighten.get(), turrets: false, shapes: shapes.get() };
+        preview_note.set("Working out the preview...".into());
+        set_timeout(
+            move || {
+                if preview_turn.get_value() != turn {
+                    return;
+                }
+                let Some((name, bytes)) = import.get_untracked() else { return };
+                spawn_local(async move {
+                    let got = api::import_preview(&name, &bytes, &choices).await;
+                    // A later change of settings has its own preview on the way.
+                    if preview_turn.get_value() != turn {
+                        return;
+                    }
+                    let frame = preview_framed.get_value().as_ref() != Some(&file);
+                    let shown = got.and_then(|(sment, longest)| ctx.show_import_preview(&sment, frame).map(|blocks| (blocks, longest)));
+                    match shown {
+                        Ok((blocks, longest)) => {
+                            preview_framed.set_value(Some(file));
+                            preview_note.set(if longest < choices.longest {
+                                format!("Shown {longest} blocks long, to keep the preview quick. At {} long the ship has the same shapes, only finer.", choices.longest)
+                            } else {
+                                format!("As it will be built: {} blocks. Drag to turn it, scroll to move nearer.", thousands(blocks))
+                            });
+                        }
+                        Err(why) => {
+                            preview::clear();
+                            preview_note.set(why);
+                        }
+                    }
+                });
+            },
+            std::time::Duration::from_millis(350),
+        );
+    });
 
     // A blueprint or design read to take something from, when it has turrets
     // to dock as well as hull blocks to place: the player chooses which.
@@ -856,7 +932,12 @@ fn App() -> impl IntoView {
             </Show>
             <Show when=move || import.get().is_some()>
                 <div class="dialog-back">
-                    <div class="dialog">
+                    <div class="dialog with-preview">
+                      <div class="preview">
+                        <div class="preview-view" node_ref=preview_holder></div>
+                        <p class="empty">{move || preview_note.get()}</p>
+                      </div>
+                      <div class="options">
                         <h2>{move || if into.get() { "Add a 3D model to the design" } else if as_station.get() { "Make a station from a 3D model" } else { "Make a ship from a 3D model" }}</h2>
                         <Show when=move || into.get()>
                             <p class="empty">"It is cut into blocks and put above the entity on screen. Move it into place there, then lock it in; until then nothing changes."</p>
@@ -899,7 +980,24 @@ fn App() -> impl IntoView {
                                        on:input=move |ev| shell.set(event_target_value(&ev).parse().unwrap_or(1))/>
                             </label>
                         </Show>
-                        <p class="empty">"To smooth the steps afterwards, use the Smooth tool (6): \"Smooth whole entity\" goes over the whole ship, as many times as you like."</p>
+                        <label class="check" title="A barrel or a deck that leans by a block or so over its whole length is laid flat, so it does not jump over by one block halfway along. Turn it off to cut the model exactly as it lies.">
+                            <input type="checkbox" prop:checked=move || straighten.get() on:change=move |ev| straighten.set(event_target_checked(&ev))/>
+                            "Straighten faces that are nearly flat"
+                        </label>
+                        <Show when=move || !into.get() && !as_station.get()>
+                            <label class="check" title="Where the file keeps a turret as an object of its own, named for what it is (turret, gun, cannon), it becomes a docked entity on a turret axis; objects named barrel, or long thin ones on the turret, are docked to the turret in turn so they can tilt. Files that do not name their parts come out as one hull: use the Make turret tool on those.">
+                                <input type="checkbox" prop:checked=move || find_turrets.get() on:change=move |ev| find_turrets.set(event_target_checked(&ev))/>
+                                "Make turrets and their barrels docked entities, where the file names them"
+                            </label>
+                        </Show>
+                        <label title="Whole blocks only gives stairs wherever the model slants. With wedges, corners, tetras and heptas, each block the surface cuts through gets the shape that fits the model there (a wall slanting across all three directions comes out as heptas and tetras, flush), and the steps that are left are smoothed as the Smooth tool does. Slabs add blocks a quarter, a half and three quarters thick where the surface lies nearly flat, and ramp the treads of shallow steps.">"Block shapes"
+                            <select on:change=move |ev| shapes.set(event_target_value(&ev))>
+                                <option value="cubes" selected=move || shapes.get() == "cubes">"Whole blocks only"</option>
+                                <option value="slopes" selected=move || shapes.get() == "slopes">"Wedges, corners, tetras and heptas too"</option>
+                                <option value="slabs" selected=move || shapes.get() == "slabs">"Those, and slabs on gentle slopes"</option>
+                            </select>
+                        </label>
+                        <p class="empty">"The Smooth tool (6) can smooth further afterwards: \"Smooth whole entity\" goes over the whole ship, as many times as you like."</p>
                         <label>"Which way is up in the file"
                             <select on:change=move |ev| up.set(event_target_value(&ev))>
                                 <option value="auto" selected=move || up.get() == "auto">"The file type's usual way"</option>
@@ -929,6 +1027,7 @@ fn App() -> impl IntoView {
                             </button>
                             <button disabled=move || importing.get() on:click=move |_| import.set(None)>"Cancel"</button>
                         </div>
+                      </div>
                     </div>
                 </div>
             </Show>
@@ -1325,6 +1424,33 @@ fn DesignInfo(ctx: Ctx) -> impl IntoView {
         ctx.current.with(|c| c.as_ref().map(&read).unwrap_or_default())
     }
     let block_search = RwSignal::new(String::new());
+    // Making a copy at another size: the scale chosen, as "num/den", while the choice is open.
+    let scaling = RwSignal::new(None::<String>);
+    let scale_now = move || {
+        let Some(choice) = scaling.get_untracked() else { return };
+        let Some((num, den)) = choice.split_once('/').and_then(|(n, d)| Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?))) else { return };
+        let design = id.get_untracked();
+        scaling.set(None);
+        spawn_local(async move {
+            match api::start_scaling(&design, num, den).await {
+                Ok(started) => {
+                    ctx.job_starting("Making the scaled copy");
+                    ctx.follow_job(started.job, move |status| {
+                        use yard_core::api::JobState;
+                        match (status.state, status.design) {
+                            (JobState::Done, Some(design)) => {
+                                ctx.refresh_designs();
+                                ctx.open_design_noting(design, status.message);
+                            }
+                            (JobState::Failed, _) => ctx.fail(status.message),
+                            _ => ctx.say(status.message),
+                        }
+                    });
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
     view! {
         <div class="info">
             <div class="name">{move || of(ctx, |s| s.name.clone())}</div>
@@ -1355,8 +1481,27 @@ fn DesignInfo(ctx: Ctx) -> impl IntoView {
                       <div class="row">
                           <button class="link" title="Give this design another name"
                                   on:click=move |_| ctx.renaming.set(Some(of(ctx, |s| s.name.clone())))>"Rename..."</button>
+                          <button class="link" title="Make a copy of this design at another size, larger or smaller, as a new design"
+                                  on:click=move |_| scaling.set(Some("1/2".to_string()))>"Scale..."</button>
                           <button class="link-danger" title="Remove this blueprint from the shipyard" on:click=move |_| ctx.deleting.set(true)>"Delete design..."</button>
                       </div>
+                      <Show when=move || scaling.with(Option::is_some)>
+                          <div class="rename">
+                              <label title="The hull is cut into blocks again at the new size, with wedges and corner pieces where its slopes fit them. The copy is a new design; this one stays as it is. Only the main entity is scaled: docked entities and links are left out, and other blocks than hull are carried over as they are.">
+                                  "Size of the copy"
+                                  <select on:change=move |ev| scaling.set(Some(event_target_value(&ev)))>
+                                      {[("1/4", "A quarter"), ("1/3", "A third"), ("1/2", "Half"), ("2/3", "Two thirds"), ("3/4", "Three quarters"), ("3/2", "One and a half times"), ("2/1", "Twice"), ("3/1", "Three times"), ("4/1", "Four times")]
+                                          .map(|(value, label)| view! { <option value=value selected=move || scaling.get().as_deref() == Some(value)>{label}</option> })
+                                          .collect_view()}
+                                  </select>
+                              </label>
+                              <p class="empty">"Walls thinner than half a block at the new size vanish: before making a hollow model smaller, give it a shell at least as many blocks thick as it shrinks by."</p>
+                              <div class="row">
+                                  <button on:click=move |_| scale_now()>"Make the copy"</button>
+                                  <button on:click=move |_| scaling.set(None)>"Cancel"</button>
+                              </div>
+                          </div>
+                      </Show>
                   }>
                 <form class="rename" on:submit=move |ev| { ev.prevent_default(); ctx.rename_design(); }>
                     <input type="text" maxlength=yard_core::blueprint::MAX_NAME.to_string() autofocus

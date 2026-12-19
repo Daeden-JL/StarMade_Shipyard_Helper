@@ -103,12 +103,28 @@ pub fn source(centre: Pos, reach: i32, by: [i32; 3], q: Pos) -> Pos {
     centre.offset(from[0].round() as i32, from[1].round() as i32, from[2].round() as i32)
 }
 
+/// Where the block at `p` goes when the point at `centre` is moved `by`.
+fn destination(centre: Pos, reach: i32, by: [i32; 3], p: Pos) -> Pos {
+    let offset = [(p.x - centre.x) as f32, (p.y - centre.y) as f32, (p.z - centre.z) as f32];
+    let w = weight(reach, offset);
+    let to = [0, 1, 2].map(|a| (offset[a] + w * by[a] as f32).round() as i32);
+    centre.offset(to[0], to[1], to[2])
+}
+
 /// The cells of a region after its point is moved `by`, in the order of
 /// [`Region::cells`]: the block each holds and the cell that block was in.
 /// Only blocks that are `movable` (asked with the cell they were in) move;
 /// the others stay where they are, and what would move onto them does not.
+///
+/// Each cell takes the block that was at the place that moved onto it, which
+/// leaves no holes in a body. A thin skin is another matter: where the point
+/// pulls it apart, or skips over it where it is squeezed, cells of it are
+/// missed. So every two blocks that were side by side and still move are
+/// joined, cell by cell, from where one goes to where the other goes, in the
+/// cells that are empty after all: a hollow body stays closed.
 pub fn moved(base: &Region, by: [i32; 3], movable: impl Fn(Pos, Block) -> bool) -> Vec<(Block, Pos)> {
-    base.cells()
+    let mut out: Vec<(Block, Pos)> = base
+        .cells()
         .zip(&base.blocks)
         .map(|(q, &old)| {
             if !old.is_air() && !movable(q, old) {
@@ -118,7 +134,83 @@ pub fn moved(base: &Region, by: [i32; 3], movable: impl Fn(Pos, Block) -> bool) 
             let block = base.get(from);
             if !block.is_air() && movable(from, block) { (block, from) } else { (Block::AIR, q) }
         })
-        .collect()
+        .collect();
+    if by == [0; 3] {
+        return out;
+    }
+    // Where each block that moves goes.
+    let goes: Vec<Option<(Block, Pos)>> = base
+        .cells()
+        .zip(&base.blocks)
+        .map(|(p, &block)| (!block.is_air() && movable(p, block)).then(|| (block, destination(base.centre, base.reach, by, p))))
+        .collect();
+    let fill = |out: &mut Vec<(Block, Pos)>, at: Pos, block: Block, from: Pos| {
+        if let Some(i) = base.index(at) {
+            if out[i].0.is_air() {
+                out[i] = (block, from);
+            }
+        }
+    };
+    // Where a squeezed skin was stepped over, the block goes there itself.
+    for (p, went) in base.cells().zip(&goes) {
+        if let Some((block, to)) = went {
+            fill(&mut out, *to, *block, p);
+        }
+    }
+    // Half of the 26 cells round a cell, so each pair and triangle is met once.
+    let sides: Vec<(i32, i32, i32)> = (-1..=1)
+        .flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| (x, y, z))))
+        .filter(|&(x, y, z)| (z, y, x) > (0, 0, 0))
+        .collect();
+    let at = |p: Pos, s: (i32, i32, i32)| -> Option<(Pos, Block, Pos)> {
+        let q = p.offset(s.0, s.1, s.2);
+        let (block, to) = goes[base.index(q)?]?;
+        Some((q, block, to))
+    };
+    let span = |a: Pos, b: Pos| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs());
+    for (p, went) in base.cells().zip(&goes) {
+        let Some((block, from)) = *went else { continue };
+        let near: Vec<Option<(Pos, Block, Pos)>> = sides.iter().map(|s| at(p, *s)).collect();
+        for (i, n) in near.iter().enumerate() {
+            let Some((q, other, to)) = *n else { continue };
+            // Blocks that touch still (by a face, an edge or a corner) need nothing.
+            let length = span(from, to);
+            if length > 1 {
+                // Joined from one end to the other, the first half in the first block.
+                for step in 0..=length {
+                    let along = |a: i32, b: i32| a + ((b - a) as f32 * step as f32 / length as f32).round() as i32;
+                    let cell = Pos::new(along(from.x, to.x), along(from.y, to.y), along(from.z, to.z));
+                    if step * 2 <= length { fill(&mut out, cell, block, p) } else { fill(&mut out, cell, other, q) }
+                }
+            }
+            // Two more blocks that touch each other and these: the skin
+            // between the three is covered, which the edges alone do not.
+            for (j, m) in near.iter().enumerate().skip(i + 1) {
+                let Some((r, third, far)) = *m else { continue };
+                let (si, sj) = (sides[i], sides[j]);
+                if (si.0 - sj.0).abs().max((si.1 - sj.1).abs()).max((si.2 - sj.2).abs()) != 1 {
+                    continue;
+                }
+                let n = span(from, to).max(span(from, far)).max(span(to, far));
+                if n <= 1 {
+                    continue;
+                }
+                let steps = 2 * n;
+                for u in 0..=steps {
+                    for v in 0..=(steps - u) {
+                        let (fu, fv) = (u as f32 / steps as f32, v as f32 / steps as f32);
+                        let pick = |a: i32, b: i32, c: i32| (a as f32 + fu * (b - a) as f32 + fv * (c - a) as f32).round() as i32;
+                        let cell = Pos::new(pick(from.x, to.x, far.x), pick(from.y, to.y, far.y), pick(from.z, to.z, far.z));
+                        // The block of whichever corner is nearest.
+                        let w0 = 1.0 - fu - fv;
+                        let (block, source) = if w0 >= fu && w0 >= fv { (block, p) } else if fu >= fv { (other, q) } else { (third, r) };
+                        fill(&mut out, cell, block, source);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The blocks alone of [`moved`].
@@ -230,20 +322,20 @@ mod tests {
             let cells = after(&base, by, |_, _| true);
             for x in -10..=10 {
                 for z in -10..=10 {
-                    // One block in every column still, and next to its neighbours'.
+                    // Something in every column still, and touching its neighbours'
+                    // (a steep part of the wall has more than one in a column).
                     let column: Vec<i32> = (-10..=10).filter(|y| !cells[&Pos::new(x, *y, z)].is_air()).collect();
-                    assert_eq!(column.len(), 1, "column {x}, {z}");
+                    assert!(!column.is_empty(), "column {x}, {z}");
                     if x < 10 {
-                        assert!((column[0] - top_of(&cells, x + 1, z)).abs() <= 1);
+                        let next: Vec<i32> = (-10..=10).filter(|y| !cells[&Pos::new(x + 1, *y, z)].is_air()).collect();
+                        let (lo, hi) = (*column.first().unwrap(), *column.last().unwrap());
+                        assert!(next.iter().any(|y| (lo - 1..=hi + 1).contains(y)), "column {x}, {z} by {by:?}");
                     }
                 }
             }
         }
         assert!(!reaches(10, [0, 7, 0]) && reaches(2, [1, 0, 0]) && !reaches(2, [1, 1, 0]));
 
-        fn top_of(cells: &HashMap<Pos, Block>, x: i32, z: i32) -> i32 {
-            (-10..=10).find(|y| !cells[&Pos::new(x, *y, z)].is_air()).unwrap()
-        }
     }
 
     #[test]
@@ -313,5 +405,46 @@ mod tests {
         expected.push((Pos::new(1, -3, 0), Pos::new(0, -3, 0)));
         assert_eq!(carried, expected);
         assert!(carried.contains(&(outside, lower)));
+    }
+
+    /// Whether air inside a hollow body can be reached from outside by faces.
+    fn leaks(cells: &HashMap<Pos, Block>, lo: i32, hi: i32, inside: Pos) -> bool {
+        let mut seen = HashSet::new();
+        let mut todo = vec![inside];
+        while let Some(p) = todo.pop() {
+            if !seen.insert(p) { continue; }
+            if p.x < lo || p.x > hi || p.y < lo || p.y > hi || p.z < lo || p.z > hi { return true; }
+            for (dx, dy, dz) in [(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)] {
+                let q = p.offset(dx, dy, dz);
+                if cells.get(&q).map_or(true, |b| b.is_air()) { todo.push(q); }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a_hollow_sphere_stays_closed_however_it_is_pulled_or_pushed() {
+        let r = 12.0f32;
+        let sphere = |p: Pos| {
+            let d = ((p.x * p.x + p.y * p.y + p.z * p.z) as f32).sqrt();
+            if d <= r && d > r - 1.0 { Block::new(HULL, 0, false) } else { Block::AIR }
+        };
+        let world = || -> HashMap<Pos, Block> { (-20..=20).flat_map(|x| (-20..=20).flat_map(move |y| (-20..=20).map(move |z| Pos::new(x, y, z)))).map(|p| (p, sphere(p))).collect() };
+        assert!(!leaks(&world(), -19, 19, Pos::new(0, 0, 0)), "the sphere itself is closed");
+        for reach in [4, 6, 10] {
+            for point in [Pos::new(0, 12, 0), Pos::new(8, 8, 0), Pos::new(7, 7, 7), Pos::new(0, -12, 0)] {
+                for by in [[0, 1, 0], [0, 3, 0], [0, -1, 0], [0, -3, 0], [2, 2, 0], [-1, 0, 2], [1, 0, 0], [3, 0, 0], [0, 0, -2]] {
+                    if !reaches(reach, by) {
+                        continue;
+                    }
+                    let base = Region::read(point, reach, sphere);
+                    let mut cells = world();
+                    for (p, b) in base.cells().zip(stretched(&base, by, |_, _| true)) {
+                        cells.insert(p, b);
+                    }
+                    assert!(!leaks(&cells, -19, 19, Pos::new(0, 0, 0)), "reach {reach} at {point:?} by {by:?}");
+                }
+            }
+        }
     }
 }

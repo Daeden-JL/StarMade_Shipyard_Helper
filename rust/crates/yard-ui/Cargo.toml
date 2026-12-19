@@ -21,7 +21,7 @@ console_error_panic_hook = "0.1"
 version = "0.3"
 features = [
   "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "HtmlInputElement",
-  "File", "FileList", "Blob", "Event", "EventTarget", "MouseEvent", "UiEvent", "WheelEvent", "KeyboardEvent", "DomRect",
+  "File", "FileList", "Blob", "Event", "EventTarget", "MouseEvent", "PointerEvent", "UiEvent", "WheelEvent", "KeyboardEvent", "DomRect",
   "Location", "History", "ResizeObserver", "Storage",
   "WebGl2RenderingContext", "WebGlProgram", "WebGlShader", "WebGlBuffer",
   "WebGlUniformLocation", "WebGlVertexArrayObject", "WebGlTexture", "HtmlImageElement",

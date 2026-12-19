@@ -576,6 +576,17 @@ pub struct Workspace {
     /// The blocks round the point the Stretch tool holds, as they were when
     /// it began to move; None until it moves, and whenever it must begin again.
     stretch: Option<Stretching>,
+    /// What the Stretch tool has changed on screen and not yet saved: the
+    /// entity it is in, where the point was taken hold of, and each step as
+    /// it was made, to take back or to save as one.
+    stretch_unsaved: Option<Unsaved>,
+}
+
+/// The stretching on screen that is not yet part of the design.
+struct Unsaved {
+    path: String,
+    origin: Pos,
+    changes: Vec<Change>,
 }
 
 /// A stretch under way (see `yard_core::stretch`).
@@ -595,6 +606,56 @@ struct Stretching {
     links: Vec<(Pos, Pos)>,
     /// What those cells hold now, if nothing else has changed them.
     now: Vec<Block>,
+    /// The stretch this one went on from when the point had gone as far as one
+    /// region allows, as it was then: when the point comes back to where this
+    /// one began, it carries on from that, and so the blocks are exactly as
+    /// they were before.
+    earlier: Option<Box<Stretching>>,
+}
+
+/// What was asked of the Stretch tool while it had changes not yet saved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StretchAsk {
+    /// To take hold of another block.
+    Take(Pos),
+    /// To let go of the block.
+    Release,
+}
+
+/// The steps of a stretch as one: each cell from what it was before the first
+/// to what it is after the last, and each link that is not as it was.
+fn net_ops(changes: &[Change]) -> Vec<Op> {
+    let mut cells: std::collections::BTreeMap<Pos, (Block, Block)> = Default::default();
+    // For each link: whether it was there before the first step, and is now.
+    let mut links: std::collections::BTreeMap<(Pos, u16, Pos), (bool, bool)> = Default::default();
+    for change in changes {
+        for &(p, before, after) in &change.cells {
+            cells.entry(p).and_modify(|c| c.1 = after).or_insert((before, after));
+        }
+        for &l in &change.unlinked {
+            links.entry(l).and_modify(|c| c.1 = false).or_insert((true, false));
+        }
+        for &l in &change.linked {
+            links.entry(l).and_modify(|c| c.1 = true).or_insert((false, true));
+        }
+    }
+    let cells: Vec<(Pos, Block)> = cells.into_iter().filter(|(_, (before, after))| before != after).map(|(p, (_, after))| (p, after)).collect();
+    let grouped = |wanted: bool| {
+        let mut by_controller: std::collections::BTreeMap<Pos, Vec<Pos>> = Default::default();
+        for ((c, _, t), (was, now)) in &links {
+            if was != now && *now == wanted {
+                by_controller.entry(*c).or_default().push(*t);
+            }
+        }
+        by_controller
+    };
+    let mut ops = Vec::new();
+    if !cells.is_empty() {
+        ops.push(Op::Set { cells, when: When::Always });
+    }
+    ops.extend(grouped(false).into_iter().map(|(controller, targets)| Op::Unlink { controller, targets }));
+    ops.extend(grouped(true).into_iter().map(|(controller, targets)| Op::Link { controller, targets }));
+    ops
 }
 
 /// The least and greatest reach of the Stretch tool, in blocks.
@@ -727,6 +788,11 @@ pub struct Ctx {
     pub brush_centred: RwSignal<bool>,
     /// The block the Stretch tool holds, where it is now.
     pub stretch: RwSignal<Option<Pos>>,
+    /// Whether the Stretch tool has changes on screen that are not saved.
+    pub stretch_unsaved: RwSignal<bool>,
+    /// What the Stretch tool is waiting to be told before it goes on: what
+    /// was asked while changes were unsaved.
+    pub stretch_ask: RwSignal<Option<StretchAsk>>,
     /// How far round that block the stretch reaches, in blocks.
     pub stretch_reach: RwSignal<i32>,
     /// Whether a stretch moves armour (hull, glass) and lights only, or every block.
@@ -742,6 +808,8 @@ pub struct Ctx {
     pub smooth_inside: RwSignal<bool>,
     /// A slope that ends against a whole block is carried on through it.
     pub smooth_sharpen: RwSignal<bool>,
+    /// Smoothing makes the treads of shallow steps ramps of slabs.
+    pub smooth_slabs: RwSignal<bool>,
     /// Whether the Paint tool's brush paints the blocks inside a solid part
     /// too, not only those on its surface (with an open face).
     pub paint_through: RwSignal<bool>,
@@ -969,6 +1037,8 @@ impl Ctx {
             brush_hollow: RwSignal::new(false),
             brush_centred: RwSignal::new(false),
             stretch: RwSignal::new(None),
+            stretch_unsaved: RwSignal::new(false),
+            stretch_ask: RwSignal::new(None),
             stretch_reach: RwSignal::new(6),
             stretch_armor_only: RwSignal::new(true),
             stretch_safe: RwSignal::new(true),
@@ -976,6 +1046,7 @@ impl Ctx {
             smooth_step: RwSignal::new(1),
             smooth_inside: RwSignal::new(true),
             smooth_sharpen: RwSignal::new(false),
+            smooth_slabs: RwSignal::new(false),
             paint_through: RwSignal::new(false),
             fill_all: RwSignal::new(false),
             fill_brush_depth: RwSignal::new(false),
@@ -2227,7 +2298,7 @@ impl Ctx {
     /// The block that bevels the edge of a step where `p` is one: a whole
     /// block of a hull material, with open air beside it and a lower tread
     /// within `step` blocks. None where there is nothing to bevel.
-    fn bevelled(w: &Workspace, entity: &yard_core::entity::Entity, p: Pos, old: Block, step: u8, inside: bool) -> Option<Block> {
+    fn bevelled(w: &Workspace, entity: &yard_core::entity::Entity, p: Pos, old: Block, step: u8, inside: bool, slabs: bool) -> Option<Block> {
         let kind = w.looks.kind(old.ty());
         if kind.shape != Shape::Cube || kind.slab != 0 || kind.faces_matter {
             return None;
@@ -2235,6 +2306,13 @@ impl Ctx {
         w.looks.material(old.ty())?;
         let air = Self::air_sides(entity, p, w.bounds?, inside);
         let at = |d: [i32; 3]| Pos::new(p.x + d[0], p.y + d[1], p.z + d[2]);
+        // The tread of a shallow step: a slab, thinner toward the edge.
+        if slabs {
+            let ramp = yard_core::smooth::ramp(air, |d| !entity.get(at(d)).is_air()).and_then(yard_core::smooth::slab_form);
+            if let Some(form) = ramp {
+                return w.looks.reshape(old, form.shape, form.slab, form.orientation);
+            }
+        }
         let mask = yard_core::smooth::bevel(air, |d| !entity.get(at(d)).is_air(), step)?;
         let form = yard_core::smooth::best_form(mask, |side| entity.get(at(yard_core::shape::SIDE_DIRS[side])).is_air())?;
         w.looks.reshape(old, form.shape, form.slab, form.orientation)
@@ -2248,6 +2326,12 @@ impl Ctx {
         }
         let reshape = |b: Block, f: &yard_core::smooth::Form| w.looks.reshape(b, f.shape, f.slab, f.orientation);
         yard_core::smooth::notch_block(entity, p, |b| Self::smoothable(w, b), reshape).is_some_and(|b| b.ty() == block.ty() && b.orientation() == block.orientation())
+    }
+
+    /// Whether a block is a slab of a hull material, such as smoothing lays.
+    fn hull_slab(w: &Workspace, b: Block) -> bool {
+        let kind = w.looks.kind(b.ty());
+        kind.shape == Shape::Cube && kind.slab > 0 && w.looks.material(b.ty()).is_some()
     }
 
     /// Whether smoothing may reshape a block: a whole cube of a hull material.
@@ -2275,6 +2359,10 @@ impl Ctx {
     /// the row cuts. None where nothing changes.
     fn row_ended(w: &Workspace, entity: &yard_core::entity::Entity, p: Pos, planned: &std::collections::HashMap<Pos, Block>, step: u8, inside: bool) -> Option<Block> {
         let old = entity.get(p);
+        // A slab laid on a tread is not the end of a row of wedges.
+        if planned.get(&p).is_some_and(|b| Self::hull_slab(w, *b)) {
+            return None;
+        }
         let air = Self::air_sides(entity, p, w.bounds?, inside);
         let at = |d: [i32; 3]| Pos::new(p.x + d[0], p.y + d[1], p.z + d[2]);
         let mask = yard_core::smooth::bevel(air, |d| !entity.get(at(d)).is_air(), step)?;
@@ -2320,6 +2408,18 @@ impl Ctx {
         w.looks.reshape(old, form.shape, form.slab, form.orientation)
     }
 
+    /// Shows a blueprint file in the import dialog's preview: its main
+    /// entity, drawn with this page's block colours. Gives its block count.
+    /// With `frame` the view is set to see all of it.
+    pub fn show_import_preview(self, sment: &[u8], frame: bool) -> Result<u64, String> {
+        let bp = Blueprint::from_sment(sment).map_err(|e| format!("The preview could not be read: {e}"))?;
+        let entity = &bp.root.entity;
+        let meshes: Vec<((i32, i32, i32), mesh::ChunkMesh)> = self.ws.with_value(|w| entity.segments().map(|(key, _)| (*key, mesh::build_segment(entity, *key, &w.looks))).collect());
+        let (low, high) = entity.bounds().map_or(([0.0; 3], [0.0; 3]), |b| (corner(b.min, -0.5), corner(b.max, 0.5)));
+        crate::preview::show(&meshes, low, high, frame);
+        Ok(entity.block_count())
+    }
+
     /// One pass of smoothing over the whole entity on screen: the edges of
     /// steps beveled, then the inside corners. One step, so Undo takes it back.
     pub fn smooth_whole(self) {
@@ -2355,6 +2455,7 @@ impl Ctx {
             step: self.smooth_step.get_untracked(),
             inside: self.smooth_inside.get_untracked(),
             sharpen: self.smooth_sharpen.get_untracked(),
+            slabs: self.smooth_slabs.get_untracked(),
             again,
         };
         self.job_starting(if again { "Smoothing again from scratch" } else { "Smoothing" });
@@ -4151,24 +4252,121 @@ impl Ctx {
 
     /// A click with the Stretch tool: takes hold of the block under it. A
     /// click past the design keeps what is held: it was most likely the
-    /// start of turning the view.
+    /// start of turning the view. With changes not yet saved, it asks first
+    /// what to do with them.
     fn stretch_click(self, x: i32, y: i32) {
         let Some(at) = self.ws.with_value(|w| Self::pick(w, x, y).map(|hit| hit.pos)) else { return };
+        if self.stretch_unsaved.get_untracked() {
+            self.stretch_ask.set(Some(StretchAsk::Take(at)));
+            return;
+        }
+        self.take_hold(at);
+    }
+
+    fn take_hold(self, at: Pos) {
         self.ws.update_value(|w| w.stretch = None);
         self.stretch.set(Some(at));
-        self.say("Holding this block: W A S D E Q move it and the blocks round it follow. Escape lets go.");
+        self.say("Holding this block: W A S D E Q move it and the blocks round it follow, as a preview. Save keeps what it did, Reset takes it back. Escape lets go.");
         self.refresh_overlay();
         self.redraw();
     }
 
-    /// Lets go of the block the Stretch tool holds; what was stretched stays.
+    /// Lets go of the block the Stretch tool holds. With changes not yet
+    /// saved, it asks first what to do with them.
     pub fn release_stretch(self) {
+        if self.stretch.get_untracked().is_none() {
+            return;
+        }
+        if self.stretch_unsaved.get_untracked() {
+            self.stretch_ask.set(Some(StretchAsk::Release));
+            return;
+        }
+        self.let_go();
+    }
+
+    /// Lets go of the block, keeping what was stretched: for a tool or an
+    /// entity changing, which cannot wait to be asked. The changes are saved.
+    pub fn release_stretch_saving(self) {
+        if self.stretch_unsaved.get_untracked() {
+            self.save_stretch();
+        }
+        self.stretch_ask.set(None);
+        self.let_go();
+    }
+
+    /// Lets go and forgets stretching that was not saved: the design it was
+    /// on screen for has gone.
+    pub fn discard_stretch(self) {
+        self.ws.update_value(|w| w.stretch_unsaved = None);
+        self.stretch_unsaved.set(false);
+        self.stretch_ask.set(None);
+        self.let_go();
+    }
+
+    fn let_go(self) {
         if self.stretch.get_untracked().is_some() {
             self.ws.update_value(|w| w.stretch = None);
             self.stretch.set(None);
             self.say("");
             self.refresh_overlay();
             self.redraw();
+        }
+    }
+
+    /// Makes the stretching on screen part of the design, as one step for Undo.
+    pub fn save_stretch(self) {
+        let Some(unsaved) = self.ws.try_update_value(|w| w.stretch_unsaved.take()).flatten() else { return };
+        self.stretch_unsaved.set(false);
+        let ops = net_ops(&unsaved.changes);
+        if ops.is_empty() {
+            return self.say("Nothing changed.");
+        }
+        self.ws.update_value(|w| w.outbox.push_back((unsaved.path.clone(), ops)));
+        self.structure_undo.set(None);
+        self.pending.update(|n| *n += 1);
+        self.pump();
+        self.say("Stretch saved. Undo takes it back in one step.");
+    }
+
+    /// Takes the stretching on screen back to how the design was before the
+    /// tool was used, and puts the point back where it was taken hold of.
+    pub fn reset_stretch(self) {
+        let Some(unsaved) = self.ws.try_update_value(|w| w.stretch_unsaved.take()).flatten() else { return };
+        self.stretch_unsaved.set(false);
+        let on_screen = self.ws.with_value(|w| w.path == unsaved.path);
+        for change in unsaved.changes.iter().rev() {
+            let back = change.inverse();
+            self.ws.update_value(|w| {
+                if let Some(e) = w.blueprint.as_mut().and_then(|bp| bp.entity_mut(&unsaved.path)) {
+                    back.apply_to(&mut e.entity);
+                }
+            });
+            if on_screen {
+                self.show_change(&back);
+            }
+        }
+        self.ws.update_value(|w| w.stretch = None);
+        if self.stretch.get_untracked().is_some() {
+            self.stretch.set(Some(unsaved.origin));
+        }
+        self.say("Stretch reset: the design is as it was before.");
+        self.refresh_overlay();
+        self.redraw();
+    }
+
+    /// The answer to what the Stretch tool asked: save or reset what is on
+    /// screen, then do what was asked; or neither, and go on stretching.
+    pub fn answer_stretch(self, save: Option<bool>) {
+        let Some(ask) = self.stretch_ask.get_untracked() else { return };
+        self.stretch_ask.set(None);
+        match save {
+            Some(true) => self.save_stretch(),
+            Some(false) => self.reset_stretch(),
+            None => return,
+        }
+        match ask {
+            StretchAsk::Take(at) => self.take_hold(at),
+            StretchAsk::Release => self.let_go(),
         }
     }
 
@@ -4225,26 +4423,28 @@ impl Ctx {
                     && s.armor_only == armor_only
                     && s.safe == safe
                     && s.base.centre.offset(s.by[0], s.by[1], s.by[2]) == held
-                    && stretch::reaches(reach, further(s))
                     && read(s.base.centre).blocks == s.now
             });
+            let begin = |earlier: Option<Box<Stretching>>| {
+                let base = read(held);
+                let links: Vec<(Pos, Pos)> = links_in(&base).into_iter().map(|(c, _, t)| (c, t)).collect();
+                // Kept in place for safety: linked blocks, and what docks rest on.
+                let fixed = if safe {
+                    let docks = yard_core::relocate::dock_cells(bp, path);
+                    links.iter().flat_map(|(c, t)| [*c, *t]).chain(docks).filter(|p| base.holds(*p)).collect()
+                } else {
+                    std::collections::HashSet::new()
+                };
+                Stretching { path: path.clone(), base, by: step, armor_only, safe, fixed, links, now: Vec::new(), earlier }
+            };
             let mut next = match kept {
-                Some(mut s) => {
+                Some(mut s) if stretch::reaches(reach, further(&s)) => {
                     s.by = further(&s);
                     s
                 }
-                None => {
-                    let base = read(held);
-                    let links: Vec<(Pos, Pos)> = links_in(&base).into_iter().map(|(c, _, t)| (c, t)).collect();
-                    // Kept in place for safety: linked blocks, and what docks rest on.
-                    let fixed = if safe {
-                        let docks = yard_core::relocate::dock_cells(bp, path);
-                        links.iter().flat_map(|(c, t)| [*c, *t]).chain(docks).filter(|p| base.holds(*p)).collect()
-                    } else {
-                        std::collections::HashSet::new()
-                    };
-                    Stretching { path: path.clone(), base, by: step, armor_only, safe, fixed, links, now: Vec::new() }
-                }
+                // As far as this region goes: a new one begins here, and this one is kept to come back to.
+                Some(s) => begin(Some(Box::new(s))),
+                None => begin(None),
             };
             let after = stretch::moved(&next.base, next.by, |p, b| b.ty() != edit::CORE_TYPE && !next.fixed.contains(&p) && (!armor_only || looks.is_armor_or_light(b.ty())));
             let cells: Vec<(Pos, Block)> = next.base.cells().zip(after.iter().map(|(b, _)| *b)).filter(|(p, b)| entity.get(*p) != *b).collect();
@@ -4272,17 +4472,36 @@ impl Ctx {
             ops.extend(grouped(&wanted).into_iter().map(|(controller, targets)| Op::Link { controller, targets }));
             next.now = after.into_iter().map(|(b, _)| b).collect();
             let held_back = !next.fixed.is_empty();
+            // Back where this one began: the blocks are as they were then, so
+            // the one it went on from carries on as it was.
+            if next.by == [0; 3] {
+                if let Some(earlier) = next.earlier.take() {
+                    next = *earlier;
+                }
+            }
             Some((next, ops, held_back))
         });
         let Some((next, ops, held_back)) = planned.flatten() else { return };
         let (moved, nothing) = (next.base.centre.offset(next.by[0], next.by[1], next.by[2]), ops.is_empty());
         // Refused (an old version on screen, an undo under way): the point stays where it is.
         if !nothing {
-            let refused = self.ws.with_value(|w| w.preview || w.stashed.is_some() || w.awaiting_history);
+            let (refused, path) = self.ws.with_value(|w| (w.preview || w.stashed.is_some() || w.awaiting_history, w.path.clone()));
+            // Only shown for now: it is part of the design when it is saved.
             // Says why, if it is refused.
-            let _ = self.submit(ops);
+            let change = self.apply_here(path.clone(), ops, false);
             if refused {
                 return;
+            }
+            if let Some(change) = change {
+                self.ws.update_value(|w| {
+                    let origin = w.stretch_unsaved.is_none().then_some(held);
+                    match (&mut w.stretch_unsaved, origin) {
+                        (Some(u), _) => u.changes.push(change),
+                        (None, Some(origin)) => w.stretch_unsaved = Some(Unsaved { path, origin, changes: vec![change] }),
+                        _ => {}
+                    }
+                });
+                self.stretch_unsaved.set(true);
             }
         }
         self.ws.update_value(|w| w.stretch = Some(next));
@@ -5000,6 +5219,7 @@ impl Ctx {
         let centred = self.brush_centred.get_untracked();
         let paint_mode = self.paint_mode.get_untracked();
         let (smooth_step, smooth_inside, smooth_sharpen) = (self.smooth_step.get_untracked(), self.smooth_inside.get_untracked(), self.smooth_sharpen.get_untracked());
+        let smooth_slabs = self.smooth_slabs.get_untracked();
         if tool == Act::Paint && paint_mode != PaintMode::Brush {
             size = [1; 3];
         }
@@ -5061,11 +5281,11 @@ impl Ctx {
                                     continue;
                                 }
                                 let new = if tool == Act::Smooth {
-                                    Self::bevelled(w, entity, p, old, smooth_step, smooth_inside)
+                                    Self::bevelled(w, entity, p, old, smooth_step, smooth_inside, smooth_slabs)
                                 } else if Self::notch_filler(w, entity, p, old) {
                                     // A wedge smoothing put in a notch goes, rather than filling it whole.
                                     Some(Block::AIR)
-                                } else if matches!(w.looks.kind(old.ty()).shape, Shape::Wedge | Shape::Corner | Shape::Tetra | Shape::Hepta) {
+                                } else if matches!(w.looks.kind(old.ty()).shape, Shape::Wedge | Shape::Corner | Shape::Tetra | Shape::Hepta) || (smooth_slabs && Self::hull_slab(w, old)) {
                                     w.looks.reshape(old, Shape::Cube, 0, 0)
                                 } else {
                                     None
@@ -5203,9 +5423,19 @@ impl Ctx {
 
     /// The same for the entity at `path`, which need not be the one on screen.
     pub fn submit_to(self, path: String, ops: Vec<Op>) -> Option<Change> {
+        self.apply_here(path, ops, true)
+    }
+
+    /// Applies a step to the copy on screen; with `send` it is queued for the
+    /// server too, without it the step is only shown (the Stretch tool's
+    /// preview, until it is saved).
+    fn apply_here(self, path: String, ops: Vec<Op>, send: bool) -> Option<Change> {
         // Edits go into the design as saved, not as the simulation left it.
         self.stop_sim();
         let applied = self.ws.try_update_value(|w| {
+            if send && w.stretch_unsaved.is_some() {
+                return Err("The stretch is not saved yet. Save it or reset it first.".to_string());
+            }
             if w.preview {
                 return Err("This is an old version, which cannot be edited. Go back to the current version, or restore this one.".to_string());
             }
@@ -5229,19 +5459,25 @@ impl Ctx {
                 w.rig = Rig::default();
                 w.switches = None;
             }
-            w.outbox.push_back((path, ops));
+            if send {
+                w.outbox.push_back((path, ops));
+            }
             Ok(Some((change, on_screen)))
         });
         match applied {
             Some(Ok(Some((change, on_screen)))) => {
-                // Any edit makes the design as it was before a relocation or a turret no longer the one to go back to.
-                self.structure_undo.set(None);
-                self.pending.update(|n| *n += 1);
+                if send {
+                    // Any edit makes the design as it was before a relocation or a turret no longer the one to go back to.
+                    self.structure_undo.set(None);
+                    self.pending.update(|n| *n += 1);
+                }
                 self.say("");
                 if on_screen {
                     self.show_change(&change);
                 }
-                self.pump();
+                if send {
+                    self.pump();
+                }
                 Some(change)
             }
             Some(Err(e)) => {
@@ -5271,7 +5507,7 @@ impl Ctx {
                 w.stale = true;
                 return Some(None);
             }
-            if w.rev != before || w.sending || !w.outbox.is_empty() || w.awaiting_history {
+            if w.rev != before || w.sending || !w.outbox.is_empty() || w.awaiting_history || w.stretch_unsaved.is_some() {
                 return None;
             }
             let Workspace { blueprint, looks, .. } = w;
@@ -5310,6 +5546,9 @@ impl Ctx {
 
     /// Asks the server to undo or redo; the result is applied when it arrives.
     pub fn history_step(self, op: Op) {
+        if self.stretch_unsaved.get_untracked() {
+            return self.say("The stretch is not saved yet. Save it or reset it first.");
+        }
         self.stop_sim();
         let queued = self.ws.try_update_value(|w| {
             if w.blueprint.is_none() || w.awaiting_history || w.preview || w.stashed.is_some() || w.path == WHOLE {
@@ -5632,4 +5871,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_steps_of_a_stretch_save_as_one_that_gives_the_same_result() {
+        use yard_core::stretch::{self, Region};
+        let hull = Block::new(5, 0, false);
+        let mut start = yard_core::Entity::new();
+        for x in -6..=6 {
+            for z in -6..=6 {
+                for y in -3..=0 {
+                    start.set(Pos::new(x, y, z), hull);
+                }
+            }
+        }
+        // Three presses up, one back, two sideways: each worked out from the entity as it is.
+        let mut shown = start.clone();
+        let mut changes = Vec::new();
+        let mut base = Region::read(Pos::new(0, 0, 0), 6, |p| shown.get(p));
+        let mut by = [0, 0, 0];
+        for step in [[0, 1, 0], [0, 1, 0], [0, 1, 0], [0, -1, 0], [1, 0, 0], [1, 0, 0]] {
+            by = [0, 1, 2].map(|a| by[a] + step[a]);
+            let after = stretch::stretched(&base, by, |_, _| true);
+            let cells: Vec<(Pos, Block)> = base.cells().zip(after).filter(|(p, b)| shown.get(*p) != *b).collect();
+            if !cells.is_empty() {
+                changes.push(edit::apply(&mut shown, &[Op::Set { cells, when: When::Always }]).unwrap());
+            }
+            if step == [1, 0, 0] && by == [1, 2, 0] {
+                // Carry on from here, as a stretch does when the point has gone as far as the region allows.
+                base = Region::read(Pos::new(1, 2, 0), 6, |p| shown.get(p));
+                by = [0, 0, 0];
+            }
+        }
+        let same = |a: &yard_core::Entity, b: &yard_core::Entity| (-12..=12).all(|x| (-8..=8).all(|y| (-12..=12).all(|z| a.get(Pos::new(x, y, z)) == b.get(Pos::new(x, y, z)))));
+        assert!(!changes.is_empty() && !same(&shown, &start));
+        let mut saved = start.clone();
+        edit::apply(&mut saved, &net_ops(&changes)).unwrap();
+        assert!(same(&saved, &shown), "saved as one is not what was shown");
+        // And taking the steps back one by one restores the start.
+        let mut back = shown.clone();
+        for change in changes.iter().rev() {
+            change.inverse().apply_to(&mut back);
+        }
+        assert!(same(&back, &start), "reset is not the start");
+    }
 }

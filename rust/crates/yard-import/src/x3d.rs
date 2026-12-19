@@ -18,6 +18,8 @@ const MAX_VISITS: usize = 1_000_000;
 #[derive(Debug, Default)]
 struct Node {
     kind: String,
+    /// The name the file gave it with DEF, if any.
+    name: String,
     fields: Vec<(String, Field)>,
 }
 
@@ -75,7 +77,7 @@ fn from_xml(element: roxmltree::Node, named: &mut HashMap<String, Rc<Node>>, dep
     if let Some(known) = element.attribute("USE").and_then(|name| named.get(name)) {
         return Ok(known.clone());
     }
-    let mut node = Node { kind: element.tag_name().name().to_string(), fields: Vec::new() };
+    let mut node = Node { kind: element.tag_name().name().to_string(), name: element.attribute("DEF").unwrap_or_default().to_string(), fields: Vec::new() };
     for attribute in element.attributes() {
         let field = match crate::text::numbers(attribute.value()) {
             Some(numbers) if !numbers.is_empty() => Field::Numbers(numbers),
@@ -117,7 +119,7 @@ pub(crate) fn read_vrml(source: Source) -> Result<Model> {
             _ => drop(lexer.next()),
         }
     }
-    let scene = Node { kind: "Scene".into(), fields: vec![("children".into(), Field::Nodes(top))] };
+    let scene = Node { kind: "Scene".into(), name: String::new(), fields: vec![("children".into(), Field::Nodes(top))] };
     build("VRML", &scene, &source)
 }
 
@@ -233,8 +235,12 @@ impl Lexer<'_> {
             }
             "DEF" => {
                 let Some(Token::Word(name)) = self.next() else { return Err(cut()) };
-                let node = self.node(named, depth + 1)?;
-                if let Some(node) = &node {
+                let mut node = self.node(named, depth + 1)?;
+                if let Some(node) = &mut node {
+                    // A node made just now has no other holder yet.
+                    if let Some(new) = Rc::get_mut(node) {
+                        new.name = name.clone();
+                    }
                     named.insert(name, node.clone());
                 }
                 return Ok(node);
@@ -244,7 +250,7 @@ impl Lexer<'_> {
         if self.next() != Some(Token::Open(b'{')) {
             return Err(cut());
         }
-        let mut node = Node { kind: word, fields: Vec::new() };
+        let mut node = Node { kind: word, name: String::new(), fields: Vec::new() };
         loop {
             let name = match self.next().ok_or_else(cut)? {
                 Token::Close(b'}') => break,
@@ -330,6 +336,10 @@ fn walk(model: &mut Model, source: &Source, node: &Node, placed: &Mat4, skin: Sk
         "Shape" => {
             *shapes += 1;
             let appearance = node.find(&["Appearance"]);
+            // The object's name, its material's and its picture's, for whoever looks for parts by name.
+            let material = appearance.and_then(|a| a.find(&["Material"])).map_or("", |m| m.name.as_str());
+            let picture = appearance.and_then(|a| a.find(&["ImageTexture"])).and_then(|p| urls(p).next()).unwrap_or_default();
+            model.part(&format!("{} {material} {picture}", node.name));
             let colour = appearance.and_then(|a| a.find(&["Material"])).map(|m| m.numbers("diffuseColor")).filter(|c| c.len() >= 3);
             skin = colour.map_or(Skin::None, |c| Skin::Flat([byte(c[0] as f32), byte(c[1] as f32), byte(c[2] as f32)]));
             if let Some(picture) = appearance.and_then(|a| a.find(&["ImageTexture"])) {

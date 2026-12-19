@@ -35,6 +35,8 @@ pub(crate) fn read(source: Source) -> Result<Model> {
     let mut skins: HashMap<String, Skin> = HashMap::new();
     let mut skin = Skin::None;
     let (mut objects, mut groups) = (0, 0);
+    // The object or group and the material being read, as the name of the part.
+    let (mut object, mut material) = (String::new(), String::new());
     let mut corners: Vec<Corner> = Vec::new();
     let mut pending = String::new();
     for raw in text.lines() {
@@ -87,6 +89,8 @@ pub(crate) fn read(source: Source) -> Result<Model> {
             }
             "usemtl" => {
                 let name = rest.trim();
+                material = name.to_string();
+                model.part(&format!("{object} {material}"));
                 skin = match skins.get(name) {
                     Some(known) => *known,
                     None => {
@@ -97,8 +101,15 @@ pub(crate) fn read(source: Source) -> Result<Model> {
                 };
             }
             "mtllib" => read_materials(&mut model, &source, rest.trim(), &mut materials),
-            "o" => objects += 1,
-            "g" => groups += 1,
+            "o" | "g" => {
+                if keyword == "o" {
+                    objects += 1;
+                } else {
+                    groups += 1;
+                }
+                object = rest.trim().to_string();
+                model.part(&format!("{object} {material}"));
+            }
             _ => {}
         }
     }

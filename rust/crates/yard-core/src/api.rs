@@ -369,6 +369,9 @@ pub struct SmoothRequest {
     pub step: u8,
     pub inside: bool,
     pub sharpen: bool,
+    /// The treads of shallow steps made ramps of slabs.
+    #[serde(default)]
+    pub slabs: bool,
     /// Every shaped hull block made whole again first, then the pass.
     #[serde(default)]
     pub again: bool,

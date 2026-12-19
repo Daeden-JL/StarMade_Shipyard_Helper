@@ -12,7 +12,8 @@
 //! (an antenna, the rim of a thin wing) that pass between those lines. A
 //! cell a triangle passes through is filled as well when there is no block
 //! of the first pass in it or right in front of or behind it along the
-//! triangle's steepest axis.
+//! triangle's steepest axis, and it is not a speck: the fringe of a face
+//! whose block is the cell next door (see `Shell::settle`).
 //!
 //! The grid is kept sparse, in pages of 16 by 16 by 16 cells that exist only
 //! where a bit is set, so a ship 4096 cells long costs what its surface
@@ -86,6 +87,13 @@ pub struct Options {
     /// nothing is added in the hollows between steps. Cells where the surface bends sharply stay whole.
     /// Not applied to files that are blocks already.
     pub smooth: bool,
+    /// Straighten what is nearly straight: a face that leans by a block or
+    /// so over its whole length (a gun barrel a few degrees off the grid, a
+    /// deck that is not quite level) is laid flat, at its average, before
+    /// the model is cut. Cut as it lies, such a face jumps over by one block
+    /// somewhere along its length. Not applied to files that are blocks
+    /// already.
+    pub straighten: bool,
 }
 
 /// The thickest shell a hollow result may have.
@@ -93,7 +101,7 @@ pub const MAX_SHELL: u8 = 16;
 
 impl Default for Options {
     fn default() -> Options {
-        Options { longest: 64, solid: true, shell: 1, up: None, turn: 0, mirror: false, smooth: false }
+        Options { longest: 64, solid: true, shell: 1, up: None, turn: 0, mirror: false, smooth: false, straighten: false }
     }
 }
 
@@ -142,7 +150,7 @@ pub fn voxelize(model: &Model, options: &Options) -> Result<Voxels> {
     }
     let mut voxels = match &model.blocks {
         Some(blocks) => place_blocks(blocks, &axes, longest, options.solid, shell)?,
-        None => voxelize_triangles(model, &axes, longest, options.solid, shell, options.smooth)?,
+        None => voxelize_triangles(model, &axes, longest, options.solid, shell, options.smooth, options.straighten)?,
     };
     if options.smooth && model.blocks.is_some() {
         notes.push("A model made of blocks is not smoothed.".into());
@@ -374,6 +382,9 @@ struct Shell {
     hits: CellMap<Hit>,
     /// The surface in each cell the model passes through, when smoothing.
     patches: Option<CellMap<Patch>>,
+    /// Cells the second pass may save: the part of the cell the surface
+    /// reaches, as the least x, y, z and the greatest, from 0 to 1.
+    maybe: CellMap<[f32; 6]>,
     work: u64,
 }
 
@@ -539,13 +550,60 @@ impl Shell {
                         if before || after {
                             continue;
                         }
-                        self.surface.set(cell);
+                        // Whether it is saved is settled once every triangle
+                        // has said how far into the cell the surface reaches.
+                        let part = piece.cut(2, layer as f64, true).cut(2, layer as f64 + 1.0, false);
+                        let reach = if part.len > 0 { &part } else { &piece };
+                        let mut found = [0.0f32; 6];
+                        for (k, axis) in [u, v, w].into_iter().enumerate() {
+                            let (low, high) = reach.range(k);
+                            found[axis] = (low - cell[axis] as f64).clamp(0.0, 1.0) as f32;
+                            found[axis + 3] = (high - cell[axis] as f64).clamp(0.0, 1.0) as f32;
+                        }
+                        let known = self.maybe.entry(index).or_insert(found);
+                        for axis in 0..3 {
+                            known[axis] = known[axis].min(found[axis]);
+                            known[axis + 3] = known[axis + 3].max(found[axis + 3]);
+                        }
                     }
                     self.touch(cell, index, id, triangle)?;
                 }
             }
         }
         Ok(())
+    }
+}
+
+impl Shell {
+    /// Ends the second pass: saves the cells it found, except the specks.
+    /// A speck is a cell the surface only reaches into from one side (it
+    /// stays in one half of the cell along some axis) where the cell on that
+    /// side is a block of the first pass already: the fringe of a face that
+    /// has its block next door, such as the corner of a slanted end. Saved,
+    /// it would stick out of the model as a lone block. A thin part passing
+    /// through has no such neighbour, or reaches across the cell.
+    fn settle(&mut self) {
+        let maybe = std::mem::take(&mut self.maybe);
+        for (index, reach) in maybe {
+            let i = index as usize;
+            let cell = [i % self.size[0], i / self.size[0] % self.size[1], i / (self.size[0] * self.size[1])];
+            // Towards which side the surface keeps along each axis, 0 for neither.
+            let side = [0, 1, 2].map(|axis| if reach[axis + 3] <= 0.5 { -1i64 } else if reach[axis] >= 0.5 { 1 } else { 0 });
+            let speck = (1..8usize).any(|pick| {
+                let step = [0, 1, 2].map(|axis| if pick >> axis & 1 == 1 { side[axis] } else { 0 });
+                // Only the neighbours on the sides the surface keeps to.
+                if (0..3).any(|axis| pick >> axis & 1 == 1 && side[axis] == 0) {
+                    return false;
+                }
+                let at = [0, 1, 2].map(|axis| cell[axis] as i64 + step[axis]);
+                (0..3).all(|axis| at[axis] >= 0 && at[axis] < self.size[axis] as i64) && self.thin.get(at.map(|v| v as usize))
+            });
+            if speck {
+                self.hits.remove(&index);
+            } else {
+                self.surface.set(cell);
+            }
+        }
     }
 }
 
@@ -649,28 +707,179 @@ fn too_many_blocks() -> ImportError {
     too_large(format!("The result would have more than {MAX_BLOCKS} blocks. Choose a smaller size."))
 }
 
-fn voxelize_triangles(model: &Model, axes: &Axes, longest: u32, solid: bool, thickness: u8, smooth: bool) -> Result<Voxels> {
+/// How far a face may lean from one of the grid's directions and still be
+/// straightened: the cosine of ten degrees.
+const NEARLY_ALONG: f64 = 0.985;
+/// The most a straightened face may have risen over its whole extent, in
+/// cells. No point of it then moves more than this, and most move less
+/// than half of it.
+const MOST_LEAN: f64 = 1.5;
+
+/// Lays flat the faces that are nearly flat (see `Options::straighten`).
+///
+/// For each of the three directions, the triangles facing nearly along it
+/// are gathered into faces: triangles that face the same way and share a
+/// corner. A face whose corners differ by no more than [`MOST_LEAN`] cells
+/// in that direction has them all moved to its average there, weighted by
+/// area. Corners are moved wherever they are used, so the faces round the
+/// straightened one follow and nothing tears open. A corner two faces claim
+/// goes with the larger.
+fn straighten(placed: &mut [Option<[V3; 3]>]) {
+    // Corners that are the same point, give or take a thousandth of a cell.
+    let key = |p: V3| p.map(|v| (v * 1024.0).round() as i64);
+    let mut points: HashMap<[i64; 3], u32> = HashMap::new();
+    let corners: Vec<Option<[u32; 3]>> = placed
+        .iter()
+        .map(|t| {
+            t.map(|t| {
+                t.map(|p| {
+                    let next = points.len() as u32;
+                    *points.entry(key(p)).or_insert(next)
+                })
+            })
+        })
+        .collect();
+    // Where each point goes along each axis, and the area of the face that says so.
+    let mut moved: Vec<[Option<(f64, f64)>; 3]> = vec![[None; 3]; points.len()];
+    for w in 0..3 {
+        // The triangles facing nearly along this axis, with their areas, and
+        // the face each belongs to (a union-find over the triangles).
+        let mut facing: Vec<(usize, f64)> = Vec::new();
+        let mut parent: Vec<usize> = Vec::new();
+        // The last such triangle seen at each point, for each way of facing.
+        let mut last: HashMap<(u32, bool), usize> = HashMap::new();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        for (id, t) in placed.iter().enumerate() {
+            let (Some(t), Some(c)) = (t, corners[id]) else { continue };
+            let normal = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+            let length = dot(normal, normal).sqrt();
+            if length <= 0.0 || normal[w].abs() < NEARLY_ALONG * length {
+                continue;
+            }
+            let here = facing.len();
+            facing.push((id, length / 2.0));
+            parent.push(here);
+            for point in c {
+                if let Some(&other) = last.get(&(point, normal[w] > 0.0)) {
+                    let (a, b) = (root(&mut parent, here), root(&mut parent, other));
+                    parent[a] = b;
+                }
+                last.insert((point, normal[w] > 0.0), here);
+            }
+        }
+        // Each face's lowest and highest corner, its area, and area times depth.
+        let mut faces: HashMap<usize, [f64; 4]> = HashMap::new();
+        for i in 0..facing.len() {
+            let (id, area) = facing[i];
+            let t = placed[id].expect("a triangle that faces somewhere");
+            let face = faces.entry(root(&mut parent, i)).or_insert([f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.0]);
+            for p in t {
+                face[0] = face[0].min(p[w]);
+                face[1] = face[1].max(p[w]);
+            }
+            face[2] += area;
+            face[3] += area * (t[0][w] + t[1][w] + t[2][w]) / 3.0;
+        }
+        for i in 0..facing.len() {
+            let (id, _) = facing[i];
+            let [low, high, area, sum] = faces[&root(&mut parent, i)];
+            if high - low > MOST_LEAN || high <= low || area <= 0.0 {
+                continue;
+            }
+            for point in corners[id].expect("a triangle that faces somewhere") {
+                let to = &mut moved[point as usize][w];
+                if to.is_none_or(|(_, by)| by < area) {
+                    *to = Some((sum / area, area));
+                }
+            }
+        }
+    }
+    for (t, c) in placed.iter_mut().zip(&corners) {
+        let (Some(t), Some(c)) = (t, c) else { continue };
+        for (p, point) in t.iter_mut().zip(c) {
+            for w in 0..3 {
+                if let Some((to, _)) = moved[*point as usize][w] {
+                    p[w] = to;
+                }
+            }
+        }
+    }
+}
+
+fn voxelize_triangles(model: &Model, axes: &Axes, longest: u32, solid: bool, thickness: u8, smooth: bool, straight: bool) -> Result<Voxels> {
+    let (fit, corners) = laid_out(model, axes, longest, straight)?;
+    cut_triangles(model, &fit, &corners, solid, thickness, smooth, &|_| true)
+}
+
+/// The model's triangles in grid cells, straightened if asked.
+fn laid_out(model: &Model, axes: &Axes, longest: u32, straight: bool) -> Result<(Fit, Vec<Option<[V3; 3]>>)> {
     let fit = Fit::new(&model.triangles, *axes, longest)?;
-    let mut shell = Shell { size: fit.size, thin: Bits::new(fit.size), surface: Bits::default(), hits: CellMap::default(), patches: smooth.then(CellMap::default), work: 0 };
+    let mut corners: Vec<Option<[V3; 3]>> = model.triangles.iter().map(|t| fit.place(t)).collect();
+    if straight {
+        straighten(&mut corners);
+    }
+    Ok((fit, corners))
+}
+
+/// Turns a model into blocks one group of its triangles at a time, all in
+/// the same grid: `group_of` gives each triangle's group, from 0 to
+/// `groups - 1`, and each group is cut as if it were the whole model (its own
+/// inside, its own shell), so parts that run into each other come out whole.
+/// A group with nothing usable in it gives nothing. Notes are on the first
+/// group that gave something. Not for files that are blocks already.
+pub fn voxelize_groups(model: &Model, options: &Options, group_of: &[u32], groups: u32) -> Result<Vec<Option<Voxels>>> {
+    let longest = options.longest.clamp(*LONGEST_RANGE.start(), *LONGEST_RANGE.end());
+    let axes = Axes::new(options.up.unwrap_or(model.up), options.turn, options.mirror);
+    let shell = options.shell.clamp(1, MAX_SHELL);
+    let (fit, corners) = laid_out(model, &axes, longest, options.straighten)?;
+    let mut notes = model.notes.clone();
+    if !model.has_colours() {
+        notes.push("The file has no colours.".into());
+    }
+    let mut out = Vec::new();
+    for group in 0..groups {
+        let cut = cut_triangles(model, &fit, &corners, options.solid, shell, options.smooth, &|id| group_of.get(id) == Some(&group));
+        out.push(match cut {
+            Ok(mut voxels) => {
+                voxels.notes = std::mem::take(&mut notes);
+                Some(voxels)
+            }
+            Err(ImportError::Empty(_)) => None,
+            Err(other) => return Err(other),
+        });
+    }
+    Ok(out)
+}
+
+/// Cuts the triangles `only` picks into blocks, in the grid `fit` lays out.
+fn cut_triangles(model: &Model, fit: &Fit, corners: &[Option<[V3; 3]>], solid: bool, thickness: u8, smooth: bool, only: &dyn Fn(usize) -> bool) -> Result<Voxels> {
+    let mut shell = Shell { size: fit.size, thin: Bits::new(fit.size), surface: Bits::default(), hits: CellMap::default(), patches: smooth.then(CellMap::default), maybe: CellMap::default(), work: 0 };
     // A mirrored model has every triangle's front and back swapped.
-    let outward = if axes.mirrors() { -1.0 } else { 1.0 };
-    let placed = |triangle: &Triangle| {
-        let corners = fit.place(triangle)?;
+    let outward = if fit.axes.mirrors() { -1.0 } else { 1.0 };
+    let placed = |id: usize| {
+        let corners = corners[id]?;
         let normal = cross(sub(corners[1], corners[0]), sub(corners[2], corners[0]));
         // A triangle squashed to a line or a point has no surface.
         (dot(normal, normal) > 0.0).then_some((corners, normal))
     };
-    for (id, triangle) in model.triangles.iter().enumerate() {
-        if let Some((corners, normal)) = placed(triangle) {
+    for id in (0..model.triangles.len()).filter(|id| only(*id)) {
+        if let Some((corners, normal)) = placed(id) {
             shell.cross_lines(id as u32, &corners, normal, outward)?;
         }
     }
     shell.surface = shell.thin.clone();
-    for (id, triangle) in model.triangles.iter().enumerate() {
-        if let Some((corners, normal)) = placed(triangle) {
+    for id in (0..model.triangles.len()).filter(|id| only(*id)) {
+        if let Some((corners, normal)) = placed(id) {
             shell.pass_through(id as u32, &corners, normal, outward)?;
         }
     }
+    shell.settle();
     let Shell { surface, hits, patches, .. } = shell;
     if hits.is_empty() {
         return Err(ImportError::Empty("The file has no usable triangles: every one of them is squashed flat.".into()));
@@ -681,7 +890,7 @@ fn voxelize_triangles(model: &Model, axes: &Axes, longest: u32, solid: bool, thi
         let size = fit.size;
         let i = index as usize;
         let centre = [(i % size[0]) as f64 + 0.5, (i / size[0] % size[1]) as f64 + 0.5, (i / (size[0] * size[1])) as f64 + 0.5];
-        let weights = nearest_on_triangle(centre, fit.place(triangle)?);
+        let weights = nearest_on_triangle(centre, corners[from as usize]?);
         colour_at(model, &triangle.paint, weights)
     };
     fill(fit.size, &surface, solid, thickness, colour, patches.as_ref())
@@ -741,6 +950,21 @@ fn place_blocks(blocks: &Blocks, axes: &Axes, longest: u32, solid: bool, shell: 
     fill(size, &surface, solid, shell, |index| colours.get(&index).copied(), None)
 }
 
+/// How many of a cell's sample points the corner a diagonal wall leaves of
+/// it fills: those of a tetra.
+const TETRA_SAMPLES: u32 = 10;
+
+/// Whether the corner a tetra's sample points fill is at the low end of
+/// the cell along axis `k`.
+fn tetra_low(mask: u64, k: usize) -> bool {
+    let n = crate::smooth::SAMPLES;
+    // The corner sample that is set says which corner it is.
+    (0..8usize).find(|c| {
+        let at = [0, 1, 2].map(|i| if c >> i & 1 == 1 { n - 1 } else { 0 });
+        mask >> (at[0] + n * at[1] + n * n * at[2]) & 1 == 1
+    }).is_some_and(|c| c >> k & 1 == 0)
+}
+
 /// Finds what the surface encloses, if asked, and lists the filled cells.
 /// With `patches` (smoothing), cells where the surface slants get the part
 /// of them the model fills, and cells the surface only clips get that part
@@ -786,24 +1010,48 @@ fn fill(size: [usize; 3], surface: &Bits, solid: bool, shell: u8, colour: impl F
     let is_solid = |cell: [usize; 3]| surface.get(cell) || outside.as_ref().is_some_and(|outside| !outside.get(cell));
     // What the plane through each cell says, where it says anything.
     let mut partial: CellMap<u64> = CellMap::default();
+    let whole = u64::MAX;
+    // Cells outside the model that a wall slanting across all three axes
+    // clips a corner of: the tetras that fill the notches between its heptas.
+    let mut clipped: Vec<u64> = Vec::new();
+    // What is built behind the surface: a cell there can be shaped too.
+    let built = |cell: [usize; 3]| surface.get(cell) || (solid && outside.as_ref().is_some_and(|outside| !outside.get(cell))) || lining.as_ref().is_some_and(|l| l.get(cell));
     if let Some(patches) = patches {
+        // A shell one block thick has nothing behind its surface for a tetra to rest on.
+        let backed = solid || thick;
         for (&index, patch) in patches {
             let cell = cell_of(index);
-            // Whole cells of the inside stay whole.
-            if !surface.get(cell) && is_solid(cell) {
-                continue;
-            }
-            let near = |d: [i32; 3]| {
+            let at = |d: [i32; 3]| {
                 let at = [0, 1, 2].map(|i| cell[i] as i64 + i64::from(d[i]));
                 // Past the edge of the grid is outside.
-                (0..3).all(|i| at[i] >= 0 && at[i] < size[i] as i64) && is_solid([at[0] as usize, at[1] as usize, at[2] as usize])
+                (0..3).all(|i| at[i] >= 0 && at[i] < size[i] as i64).then(|| [at[0] as usize, at[1] as usize, at[2] as usize])
             };
-            if let Some(mask) = patch.samples(near) {
+            let near = |d: [i32; 3]| at(d).is_some_and(is_solid);
+            let Some((mask, snapped)) = patch.samples(near, cell.map(|v| v as i64), backed) else { continue };
+            if surface.get(cell) {
                 partial.insert(index, mask);
+            } else if !snapped {
+                // Whole cells of the inside stay whole, and the outside empty.
+            } else if is_solid(cell) {
+                // Behind the surface: the corner the wall cuts off it.
+                if mask != whole && mask != 0 && built(cell) {
+                    partial.insert(index, mask);
+                }
+            } else if mask.count_ones() == TETRA_SAMPLES {
+                // In front of it: the corner the wall leaves, if what it rests on is built.
+                let corner = |k: usize| if tetra_low(mask, k) { -1 } else { 1 };
+                let rests = (0..3).all(|k| {
+                    let mut d = [0; 3];
+                    d[k] = corner(k);
+                    at(d).is_some_and(built)
+                });
+                if rests {
+                    partial.insert(index, mask);
+                    clipped.push(index);
+                }
             }
         }
     }
-    let whole = u64::MAX;
     // Which sides of a cell face the open air: a neighbour that is not part
     // of the model and can be reached from outside it (or is past the edge
     // of the grid). The inside of a hollow ship is not open air.
@@ -849,12 +1097,20 @@ fn fill(size: [usize; 3], surface: &Bits, solid: bool, shell: u8, colour: impl F
                         }
                         out.push(Cell { pos, inside: false, colour: colour(index), partial: mask.filter(|&m| m != whole), air: air_of(cell) });
                     } else if (solid && outside.as_ref().is_some_and(|outside| !outside.get(cell))) || lining.as_ref().is_some_and(|l| l.get(cell)) {
-                        out.push(Cell { pos, inside: true, colour: None, partial: None, air: 0 });
+                        match partial.get(&index) {
+                            // A cell behind the surface that a slanting wall cuts the corner off.
+                            Some(&mask) => out.push(Cell { pos, inside: false, colour: colour(index), partial: Some(mask), air: air_of(cell) }),
+                            None => out.push(Cell { pos, inside: true, colour: None, partial: None, air: 0 }),
+                        }
                     }
                 }
             }
         }
     });
+    for index in clipped {
+        let cell = cell_of(index);
+        out.push(Cell { pos: cell.map(|v| v as u16), inside: false, colour: colour(index), partial: partial.get(&index).copied(), air: air_of(cell) });
+    }
     if out.len() > MAX_BLOCKS {
         return Err(too_many(out.len()));
     }

@@ -27,6 +27,7 @@ pub mod pivot;
 pub mod rawtag;
 pub mod relocate;
 pub mod rig;
+pub mod scale;
 pub mod shape;
 pub mod sim;
 pub mod smooth;
