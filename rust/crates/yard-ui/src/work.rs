@@ -27,6 +27,10 @@ use yard_core::links::{self, Slot};
 use yard_core::pick::{self, Hit};
 use yard_core::{mesh, Block, Blueprint, Pos};
 
+#[path = "work_systems.rs"]
+mod systems;
+pub use systems::{FadeMode, SysChoice, SysItem, SysResult};
+
 /// Above this many blocks the side panel's statistics are not recounted after
 /// every edit; they catch up when the design is opened again.
 const LIVE_STATS_LIMIT: u64 = 300_000;
@@ -168,6 +172,9 @@ pub enum Tool {
     /// Click three blocks of a floor (where ships are picked up, where they
     /// rest, where they are shot out) to lay out a docking bay.
     Bay,
+    /// Choose systems on the right (thrusters, a reactor, shields, weapons)
+    /// and have them laid out inside the hull.
+    Systems,
 }
 
 /// One thing a click can do.
@@ -508,6 +515,7 @@ impl Tool {
             (Tool::Turret, _) => "Click two blocks to mark the corners of the part to cut out as a turret; right-click blocks in the box (as many as the brush takes) to leave them on the ship, or take them back, Shift+right-click for the whole section of touching blocks",
             (Tool::Smooth, _) => "Click to bevel the edges of steps in the brush with wedges, right-click to turn wedges back into whole blocks",
             (Tool::Use, _) => "Click a button, a switch, a door or a light to use it as in the game (R). Nothing in the design changes",
+            (Tool::Systems, _) => "Choose systems on the right; they are laid out inside the hull and shown in colour. Nothing changes until you build them",
             (Tool::Bay, _) => "Click three blocks of one floor: where ships are picked up, where they rest and where they are shot out. Then Build the bay on the right",
             (Tool::Stretch, _) => "Click a block to take hold of it, then move it with W A S D E Q: the blocks round it stretch after it or cave in. Escape lets go",
             (Tool::Clone, _) => "Copy the docked entity on screen: choose on the right what it replaces, or where its new rail goes, then click the cell for the rail (Shift-click the space in front of a block); Enter confirms, Escape cancels",
@@ -531,6 +539,7 @@ impl Tool {
             Tool::Clone => (!right).then_some(Act::Core),
             Tool::Stretch => (!right).then_some(Act::Stretch),
             Tool::Bay => (!right).then_some(Act::Bay),
+            Tool::Systems => None,
         }
     }
 }
@@ -903,6 +912,21 @@ pub struct Ctx {
     /// The two corners of the box being chosen for a turret; the second
     /// once it has been clicked.
     pub turret_box: RwSignal<Option<(Pos, Option<Pos>)>>,
+    /// The numbers the game works systems out with, once they are fetched.
+    pub sys_rules: RwSignal<Option<std::sync::Arc<yard_core::sysrules::Rules>>>,
+    /// The open design's numbers: mass, thrust, power, shields, weapons.
+    pub stats: RwSignal<Option<yard_core::sysstats::Stats>>,
+    /// The design is too large to work out after every edit.
+    pub stats_skipped: RwSignal<bool>,
+    stats_turn: StoredValue<u32>,
+    /// What the System generator has been asked for, and what comes of it.
+    pub sys: RwSignal<SysChoice>,
+    pub sys_result: RwSignal<Option<SysResult>>,
+    sys_plan: StoredValue<Option<yard_core::sysgen::Plan>>,
+    sys_marks: StoredValue<Vec<systems::MarkBox>>,
+    /// What the generator fades out so systems show, and how see-through that is, in percent.
+    pub fade_mode: RwSignal<FadeMode>,
+    pub fade_see_through: RwSignal<u32>,
     /// The docking bay being laid out with the Bay tool.
     pub bay: RwSignal<BayChoice>,
     /// What the bay chosen so far comes to, or what is wrong with it: whether it can be built, and the words.
@@ -1089,6 +1113,31 @@ fn draw_yard_room(overlay: &mut Overlay, room: &yard_core::api::YardSpace) {
             }
         }
     }
+    // The anchor: the cell the design's core sits in, boxed in orange, with
+    // the station's x (red), y (green: the station's up) and z (blue) axes
+    // drawn from it as arrows, so it shows how the design lies in the station.
+    overlay.wire_box([-0.75; 3], [0.75; 3], [255, 170, 40, 255]);
+    overlay.wire_box([-0.6; 3], [0.6; 3], [255, 170, 40, 255]);
+    let longest = (0..3).map(|i| hi[i] - lo[i]).fold(0.0, f32::max);
+    let reach = (longest / 10.0).clamp(6.0, 40.0);
+    for (axis, color) in room.station.iter().zip([[255, 80, 70, 255], [90, 235, 110, 255], [90, 140, 255, 255]]) {
+        let Some(along) = axis.iter().position(|v| *v != 0) else { continue };
+        let sign = f32::from(axis[along].signum());
+        let at = |forward: f32, side: usize, out: f32| {
+            let mut p = [0.0; 3];
+            p[along] = sign * forward;
+            p[(along + side) % 3] = out;
+            p
+        };
+        let tip = at(reach, 1, 0.0);
+        overlay.line(at(0.75, 1, 0.0), tip, color);
+        let barb = reach / 6.0;
+        for side in [1, 2] {
+            for out in [-barb, barb] {
+                overlay.line(tip, at(reach - 2.0 * barb, side, out), color);
+            }
+        }
+    }
 }
 
 impl Ctx {
@@ -1138,6 +1187,16 @@ impl Ctx {
             rail_move: RwSignal::new(None),
             rails_to_move: RwSignal::new(Vec::new()),
             turret_box: RwSignal::new(None),
+            sys_rules: RwSignal::new(None),
+            stats: RwSignal::new(None),
+            stats_skipped: RwSignal::new(false),
+            stats_turn: StoredValue::new(0),
+            sys: RwSignal::new(SysChoice::default()),
+            sys_result: RwSignal::new(None),
+            sys_plan: StoredValue::new(None),
+            sys_marks: StoredValue::new(Vec::new()),
+            fade_mode: RwSignal::new(FadeMode::Off),
+            fade_see_through: RwSignal::new(75),
             bay: RwSignal::new(BayChoice::default()),
             bay_note: RwSignal::new((false, String::new())),
             turret_base: RwSignal::new(3),
@@ -2124,6 +2183,7 @@ impl Ctx {
     pub fn show_entity(self, path: String, frame: bool) {
         // Whatever is chosen, the design itself is what is shown.
         self.leave_core_preview();
+        self.touch_stats();
         // A piece goes into the entity it was made for.
         if self.placing.with_untracked(|p| p.as_ref().is_some_and(|p| p.entity != path)) {
             self.cancel_piece();
@@ -2543,6 +2603,28 @@ impl Ctx {
         }
         if low[0] > high[0] {
             (low, high) = ([0.0; 3], [0.0; 3]);
+        } else {
+            // Which way is forward in the game (+Z): a green arrow over the
+            // top of the model, from its middle out past its nose, and a
+            // green frame round its front end.
+            const FORWARD: [u8; 4] = [90, 235, 110, 255];
+            let longest = (0..3).map(|a| high[a] - low[a]).fold(0.0, f32::max);
+            let reach = (longest * 0.18).clamp(3.0, 400.0);
+            let barb = reach / 3.0;
+            let (x, y) = ((low[0] + high[0]) / 2.0, high[1] + (longest * 0.04).clamp(1.5, 60.0));
+            let tip = [x, y, high[2] + reach];
+            marks.line([x, y, (low[2] + high[2]) / 2.0], tip, FORWARD);
+            for (dx, dy) in [(-barb, 0.0), (barb, 0.0), (0.0, -barb), (0.0, barb)] {
+                marks.line(tip, [x + dx, y + dy, tip[2] - 2.0 * barb], FORWARD);
+            }
+            let front = [[low[0], low[1]], [high[0], low[1]], [high[0], high[1]], [low[0], high[1]]];
+            for i in 0..4 {
+                let (a, b) = (front[i], front[(i + 1) % 4]);
+                marks.line([a[0], a[1], high[2]], [b[0], b[1], high[2]], FORWARD);
+            }
+            // The arrow is part of what the view backs off to see.
+            high[1] = y + barb;
+            high[2] = tip[2];
         }
         crate::preview::show(&parts, &marks, low, high, frame);
         Ok((blocks, turrets, barrels))
@@ -3010,6 +3092,7 @@ impl Ctx {
         });
         let (turret, base) = (self.turret_box.get_untracked(), self.turret_base.get_untracked());
         let bay = self.bay.get_untracked();
+        let planned = if self.tool.get_untracked() == Tool::Systems { self.sys_marks.get_value() } else { Vec::new() };
         let (grab, docker) = (self.turret_grab.get_untracked(), self.turret_docker.get_untracked());
         let excluded = self.turret_excluded.get_untracked();
         let info = self
@@ -3026,6 +3109,7 @@ impl Ctx {
                 if w.path != WHOLE {
                     Self::mark_structure(w, relocating, turret, (base, grab, docker), &excluded, &mut marks);
                     Self::mark_bay(w, &bay, &mut marks);
+                    Self::mark_systems(&planned, &mut marks);
                 }
                 if let Some(r) = &mut w.renderer {
                     r.set_marks(&marks);
@@ -5947,6 +6031,7 @@ impl Ctx {
 
     /// Brings the viewport and the side panel up to date after blocks changed.
     fn show_change(self, change: &Change) {
+        self.touch_stats();
         let stats = self.ws.try_update_value(|w| {
             // The parts were put together from the blocks as they were.
             if w.path != WHOLE {

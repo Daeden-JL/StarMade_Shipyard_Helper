@@ -4,6 +4,7 @@ mod accounts;
 mod app;
 mod auth;
 mod chat;
+mod gameconfig;
 mod history;
 mod importer;
 mod jobs;

@@ -132,7 +132,7 @@ fn SignIn(account: Account) -> impl IntoView {
     view! {
         <div class="signin-back">
             <div class="signin">
-                <h1>"Shipyard"</h1>
+                <h1><img class="logo" src="/logo.svg" alt="" width="28" height="28"/>" Shipyard"</h1>
                 <p class="empty">"Design ships for the game in your browser. Your account is your player in the game."</p>
                 <h2>"From the game"</h2>
                 <ol class="steps">

@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" alt="Shipyard Helper logo" width="128"></p>
+
 # StarMade Shipyard Helper
 
 Two parts that work together:

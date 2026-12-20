@@ -315,7 +315,7 @@ impl Sync {
                     }
                 }
             }
-            yard_core::api::YardSpace { min, max, axis, over }
+            yard_core::api::YardSpace { min, max, axis, over, orientation: room.orientation, station: yard_core::dock::shipyard_station_axes(room.orientation) }
         });
         Some(YardLinkInfo { station: link.station.clone(), at: link.at, name: link.name.clone(), in_step, status, space })
     }

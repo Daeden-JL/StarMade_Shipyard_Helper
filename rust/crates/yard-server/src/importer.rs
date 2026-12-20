@@ -71,7 +71,22 @@ pub fn ship_from_model(
     choices: &Choices,
     step: &dyn Fn(u32, &str) -> bool,
 ) -> Result<(Blueprint, Vec<String>), String> {
-    build(catalog, shaper, palette, game_version, name, file_name, bytes, choices, step).map(|(bp, notes, _)| (bp, notes))
+    build(catalog, shaper, palette, game_version, name, file_name, bytes, choices, step).map(|(bp, notes, _, _)| (bp, notes))
+}
+
+/// The ship [`ship_from_model`] makes, for showing before it is made, and
+/// the size the model has in its file: along the ship's width, height and
+/// length, in the file's own units.
+pub fn preview_from_model(
+    catalog: &Catalog,
+    shaper: &yard_core::smooth::Shaper,
+    palette: &[(u16, [u8; 3])],
+    game_version: &str,
+    file_name: &str,
+    bytes: &[u8],
+    choices: &Choices,
+) -> Result<(Blueprint, Option<[f64; 3]>), String> {
+    build(catalog, shaper, palette, game_version, "Preview", file_name, bytes, choices, &|_, _| true).map(|(bp, _, _, own)| (bp, own))
 }
 
 /// The blocks of a model as a piece to fit into another design: what
@@ -91,7 +106,7 @@ pub fn piece_from_model(
 ) -> Result<(Blueprint, Vec<String>), String> {
     // A piece is hull to place: its turrets stay part of it.
     let choices = &Choices { turrets: false, ..choices.clone() };
-    let (mut bp, notes, middle) = build(catalog, shaper, palette, game_version, name, file_name, bytes, choices, step)?;
+    let (mut bp, notes, middle, _) = build(catalog, shaper, palette, game_version, name, file_name, bytes, choices, step)?;
     let root = &mut bp.root;
     root.entity.set(Pos::new(0, 0, 0), middle);
     root.header.refresh(&root.entity);
@@ -110,12 +125,13 @@ fn build(
     bytes: &[u8],
     choices: &Choices,
     step: &dyn Fn(u32, &str) -> bool,
-) -> Result<(Blueprint, Vec<String>, Block), String> {
+) -> Result<(Blueprint, Vec<String>, Block, Option<[f64; 3]>), String> {
     if !step(1, "Reading the model file") {
         return Err(STOPPED.into());
     }
     let model = yard_import::read(file_name, bytes).map_err(|e| e.to_string())?;
     let options = Options { longest: choices.longest, solid: choices.solid, shell: choices.shell, up: choices.up, turn: choices.turn % 4, mirror: choices.mirror, smooth: choices.smooth, straighten: choices.straighten };
+    let own = yard_import::measure(&model, &options);
     if !step(2, &format!("Cutting {} triangles into blocks", model.triangles.len())) {
         return Err(STOPPED.into());
     }
@@ -332,7 +348,7 @@ fn build(
         notes.push(format!("Shaped: {shaped} blocks are wedges, corners, tetras, heptas{}.", if choices.slabs { " and slabs" } else { "" }));
     }
     notes.push(format!("Made of {} blocks, {} by {} by {}.", voxels.cells.len(), voxels.size[0], voxels.size[1], voxels.size[2]));
-    Ok((bp, notes, middle))
+    Ok((bp, notes, middle, own))
 }
 
 /// Cuts a turret out of the main entity and docks it back on a turret axis,

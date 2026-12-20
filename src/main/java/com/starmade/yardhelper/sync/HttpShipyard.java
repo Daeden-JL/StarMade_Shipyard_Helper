@@ -18,7 +18,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** The shipyard over HTTP. */
-public final class HttpShipyard implements Shipyard, Accounts, AutoCloseable {
+public final class HttpShipyard implements Shipyard, Accounts, GameConfig.Target, AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String TOKEN_HEADER = "x-yard-sync-token";
     private static final String PRINT_HEADER = "x-yard-print";
@@ -260,6 +260,31 @@ public final class HttpShipyard implements Shipyard, Accounts, AutoCloseable {
                 .build();
         int status = send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
         if (status / 100 != 2) throw refused("confirming design " + design, status);
+    }
+
+    @Override
+    public String configPrint() throws IOException {
+        HttpRequest request = request("/api/sync/config", SHORT).GET().build();
+        HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (response.statusCode() != 200) throw refused("asking for the config's fingerprint", response.statusCode());
+        return JSON.readTree(response.body()).path("print").asText("");
+    }
+
+    @Override
+    public void putConfig(String name, byte[] bytes) throws IOException {
+        HttpRequest request = request("/api/sync/config/" + enc(name), LONG)
+                .header("Content-Type", "application/octet-stream")
+                .PUT(HttpRequest.BodyPublishers.ofByteArray(bytes))
+                .build();
+        int status = send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+        if (status / 100 != 2) throw refused("sending " + name, status);
+    }
+
+    @Override
+    public void configDone(String print) throws IOException {
+        ObjectNode body = JSON.createObjectNode();
+        body.put("print", print);
+        post("/api/sync/config", body, "confirming the game's config");
     }
 
     @Override

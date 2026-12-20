@@ -20,6 +20,9 @@ import java.nio.file.Paths;
 
 /** Mod entry point: wires the assistant into the server. */
 public class ShipyardHelperMod extends StarMod {
+    private final YardGuard guard = new YardGuard();
+    private boolean guardFailed;
+
     /** Matches the mod "name" in mod.json, so our files sit with StarLoader's own. */
     public static final String MODDATA_DIR = "moddata/StarMade_Shipyard_Helper";
     /** Server ticks between housekeeping runs. */
@@ -30,6 +33,7 @@ public class ShipyardHelperMod extends StarMod {
     /** Read by the /shipyard command's own thread. */
     private volatile HttpShipyard shipyard;
     private Presence presence;
+    private com.starmade.yardhelper.sync.GameConfig gameConfig;
     private ShipyardCommand links;
 
     @Override
@@ -66,6 +70,15 @@ public class ShipyardHelperMod extends StarMod {
             @Override
             public void run() {
                 pump.tick();
+                if (guardFailed) return;
+                try {
+                    guard.tick();
+                } catch (Throwable t) {
+                    if (!guardFailed) {
+                        guardFailed = true;
+                        System.err.println("[Shipyard Helper] The shipyard overlap watch failed and is off: " + t);
+                    }
+                }
             }
         }.runTimer(this, 1);
 
@@ -105,6 +118,10 @@ public class ShipyardHelperMod extends StarMod {
             presence = new Presence(new LiveRoster(), shipyard, new PumpThread(pump),
                     line -> System.err.println("[Shipyard Helper] " + line), System::currentTimeMillis);
             presence.start();
+            // The game runs in its own folder: server.cfg and data/config are found from there.
+            gameConfig = new com.starmade.yardhelper.sync.GameConfig(Paths.get("").toAbsolutePath(), shipyard,
+                    line -> System.err.println("[Shipyard Helper] " + line));
+            gameConfig.start();
             logInfo("Blueprint sync on: " + blueprints + " with the shipyard at " + config.syncUrl
                     + " every " + config.syncIntervalSeconds + " s" + (config.syncToken.isEmpty() ? "" : ", with a secret")
                     + (yards == null ? ", shipyards left alone" : ", shipyards: " + config.syncShipyards));
@@ -120,6 +137,7 @@ public class ShipyardHelperMod extends StarMod {
         try {
             if (links != null) links.close();
             if (presence != null) presence.stop();
+            if (gameConfig != null) gameConfig.stop();
             if (sync != null) sync.stop();
             if (shipyard != null) shipyard.close();
         } catch (Throwable t) {

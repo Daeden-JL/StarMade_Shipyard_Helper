@@ -24,6 +24,12 @@ pub async fn catalog() -> Result<Vec<ClientBlock>, String> {
     res.json().await.map_err(|e| e.to_string())
 }
 
+/// The numbers the game works systems out with, read from its config.
+pub async fn system_rules() -> Result<yard_core::sysrules::Rules, String> {
+    let res = check(Request::get("/api/systems").send().await.map_err(unreachable_server)?).await?;
+    res.json().await.map_err(|e| e.to_string())
+}
+
 /// The 3D models the game draws for some blocks in place of a cube.
 pub async fn models() -> Result<yard_core::model::ModelSet, String> {
     let res = check(Request::get("/api/models").send().await.map_err(unreachable_server)?).await?;
@@ -236,9 +242,9 @@ impl ImportChoices {
 }
 
 /// What a 3D model would become with these choices: a blueprint file that
-/// is saved nowhere, and the length it was cut at (a long ship is shown
-/// shorter).
-pub async fn import_preview(file_name: &str, bytes: &[u8], choices: &ImportChoices) -> Result<(Vec<u8>, u32), String> {
+/// is saved nowhere, the length it was cut at (a long ship is shown
+/// shorter), and the size the model has in its file.
+pub async fn import_preview(file_name: &str, bytes: &[u8], choices: &ImportChoices) -> Result<(Vec<u8>, u32, Option<[f64; 3]>), String> {
     let name = js_sys::encode_uri_component(file_name);
     let res = Request::post(&format!("/api/designs/import-preview?name={name}&{}", choices.query()))
         .header("Content-Type", "application/octet-stream")
@@ -249,7 +255,12 @@ pub async fn import_preview(file_name: &str, bytes: &[u8], choices: &ImportChoic
         .map_err(unreachable_server)?;
     let res = check(res).await?;
     let longest = res.headers().get("x-yard-preview-longest").and_then(|v| v.parse().ok()).unwrap_or(choices.longest);
-    Ok((res.binary().await.map_err(|e| e.to_string())?, longest))
+    // The model's width, height and length in its file's own units.
+    let own = res.headers().get("x-yard-model-size").and_then(|v| {
+        let sides: Vec<f64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+        <[f64; 3]>::try_from(sides).ok().filter(|s| s.iter().all(|n| n.is_finite() && *n >= 0.0))
+    });
+    Ok((res.binary().await.map_err(|e| e.to_string())?, longest, own))
 }
 
 /// Starts turning a 3D model file into a new design on the server; follow

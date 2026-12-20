@@ -636,6 +636,14 @@ pub struct YardSpace {
     /// How many blocks the main entity sticks out on the tested sides:
     /// -x, +x, -y, +y, -z, +z.
     pub over: [i32; 6],
+    /// The orientation the shipyard's anchor block has in the station. The
+    /// anchor itself is the cell the design's core sits in: the origin.
+    #[serde(default)]
+    pub orientation: u8,
+    /// The station's x, y and z axes as directions among the design's
+    /// blocks; all zero when not known.
+    #[serde(default)]
+    pub station: [[i8; 3]; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

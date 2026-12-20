@@ -98,6 +98,14 @@ The rules are the game's (`yard-core/src/links.rs`, sources in `tools/link-rules
 
 Where it differs from the game: Shift takes the whole touching group for every pair, where the game, for a few pairs, takes only the clicked block and its six neighbours. Links made in the game stay as they are even where they break a rule; only new links are checked.
 
+### Systems
+
+The Systems tool (G) lays out a design's systems in the room inside its hull: thrusters, a reactor with stabilizers and chambers, shields, weapons (computer, modules, a second weapon and an effect with their ratios) and any other block by count. Each system is a card with its size and what that size gives: top speed, acceleration and turn rate for thrusters against the design's mass, generation against use for power, capacity and recharge for shields, damage and power for weapons. A system that only takes part of the space can be aligned to a side (front, back, top, bottom, left, right, or the middle). "Fit the space" grows every system by the same factor to fill a chosen share of the free room, never below the sizes asked for. The plan is drawn in the view as it changes; "See inside" fades the hull, or everything except the planned systems, by an adjustable amount. A warning says when the systems do not fit, and how many blocks there was room for. "Build" places the plan as one step, every system in one touching group and linked to its computer.
+
+A bar along the bottom of the view shows the open design's running numbers (mass, thrust, power, shields, weapons) and warnings, kept up to date as blocks change; "More" opens the detail. For designs over 1.5 million blocks it is worked out on request.
+
+The numbers come from the game's own configuration (`yard-core/src/sysrules.rs`, `sysstats.rs`, `sysgen.rs`): the game server's, once the mod has sent it (see Game server sync), otherwise the install this server reads. The note at the foot of the Systems panel says which. Not checked against the running game: that a generated layout shows the same numbers there.
+
 ### The whole design, and docked parts in motion
 
 A design with docked entities has a "Whole design" entry above its entity list. It shows every entity where the design docks it: turrets on their axes, wings and doors on their rails, and what is docked to those in turn. It is for looking; blocks and links are edited in the entities themselves, which the panel's Edit buttons open.
@@ -146,7 +154,13 @@ How it works:
 - Every few seconds the agent posts the game's list to `/api/sync/report` and gets back what to upload (`PUT /api/sync/blueprints`) and what to download (`GET /api/sync/designs/<id>/file`, then `POST /api/sync/done`).
 - A blueprint the game is in the middle of saving is reported as busy and left alone. A blueprint missing from a report counts as deleted, so the agent sends no report at all if it cannot read the folder.
 
+### The game server's configuration
+
+The mod also sends the game server's block configuration (`BlockConfig.xml`, `BlockTypes.properties`, the block behaviour configuration and a custom one if there is one) and two lines of `server.cfg` (`THRUST_SPEED_LIMIT`, `WEAPON_RANGE_REFERENCE`), so the system numbers shown here are the ones that server plays by. It checks every 10 minutes and sends again when anything changed (`GET|POST /api/sync/config`, `PUT /api/sync/config/<name>`). Nothing else of `server.cfg` leaves the game server.
+
 ### Designs in game shipyards
+
+"Open shipyard design" in the top bar opens the design a shipyard has loaded right now: the design here that is linked to it, or a new one brought over from it.
 
 A design can also be linked to a design held in a shipyard in the game: "Link to a shipyard design..." under the sync box lists the shipyards the game reports, with the designs each holds. "Send this one" makes this design replace the shipyard's; "Take the shipyard's" brings the shipyard's design here (what this design held is kept as `<name> shipyard copy` if it differs); "New design in this shipyard" makes one in a free shipyard. From then on the two follow each other, the same way a design and its blueprint do.
 

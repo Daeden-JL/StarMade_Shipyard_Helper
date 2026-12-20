@@ -467,6 +467,9 @@ table.users button { padding: 1px 8px; font-size: 12px; }
 .game-yard .yard-design span { flex: 1 1 0; }
 .game-yard .yard-design button { flex: none; padding: 2px 10px; }
 .game-yard .yard-design { flex-wrap: nowrap; margin-left: 0; }
+img.logo { flex: none; border-radius: 6px; vertical-align: -5px; }
+.forward-key .arrow { color: #5aeb6e; font-weight: 700; }
+.yard-design .loaded-now { color: #8fd3ff; }
 .design .yard-tag { display: block; color: #8fd3ff; font-size: 12px; }
 .design .yard-tag.waiting { color: var(--warn); }
 /* Explanations folded behind a "?" beside the heading, and a parts list that gets the room. */
@@ -479,3 +482,46 @@ table.users button { padding: 1px 8px; font-size: 12px; }
 .parts { min-height: 260px; }
 /* The links under a design's name: apart from each other, and onto a second line where they must. */
 .side .info .row { display: flex; flex-wrap: wrap; gap: 2px 14px; align-items: baseline; }
+
+/* The System generator's panel. */
+.systems label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0; font-size: 12px; }
+.systems label input[type="number"] { width: 92px; flex: none; }
+.systems label select { width: auto; max-width: 60%; margin: 0; }
+.systems label input[type="range"] { flex: 1; min-width: 80px; }
+.systems label.check { justify-content: flex-start; }
+.systems .system { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px 8px; margin: 8px 0; }
+.systems .system h3 { margin: 0 0 4px; justify-content: space-between; }
+.systems button.x { flex: none; padding: 0 7px; font-size: 14px; line-height: 20px; }
+.systems .row.sized { align-items: flex-end; }
+.systems .row.sized label { flex: 2; flex-direction: column; align-items: flex-start; gap: 2px; margin: 0; }
+.systems .row.sized button { flex: 1; }
+.systems .told { color: var(--dim); font-size: 12px; margin: 6px 0; line-height: 1.4; }
+.systems .alert, .statbar .alert { color: var(--bad); font-size: 12px; margin: 6px 0; line-height: 1.4; }
+.systems .alert.soft { color: var(--warn); }
+.systems .chamber { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; margin: 2px 0; }
+.systems .chamber small { color: var(--dim); }
+.systems .sys-piece { display: flex; align-items: center; gap: 6px; font-size: 12px; margin: 2px 0; }
+.systems .sys-piece i { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.systems .sys-piece span { flex: 1; }
+.systems .sys-piece.alert b { color: var(--bad); }
+
+/* The running stats under the view. */
+.view .statbar {
+  position: absolute; left: calc(var(--l) + 12px); right: calc(var(--r) + 12px); bottom: 8px; z-index: 3;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; padding: 6px 12px;
+  background: var(--glass); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--line); border-radius: 10px; font-size: 12px; color: var(--dim);
+  transition: left 0.22s ease, right 0.22s ease;
+}
+.view .statbar:hover, .view .statbar.open { background: var(--glass-solid); }
+.view .statbar b { color: var(--text); font-weight: 600; }
+.view .statbar .short, .view .statbar .short b { color: var(--warn); }
+.view .statbar button { padding: 2px 8px; font-size: 12px; }
+.view .statbar button.more { margin-left: auto; }
+.view .statbar .detail { flex-basis: 100%; max-height: 38vh; overflow: auto; border-top: 1px solid var(--line); padding-top: 6px; }
+.view .statbar table { border-collapse: collapse; margin: 4px 0 8px; }
+.view .statbar th, .view .statbar td { text-align: right; padding: 1px 10px 1px 0; }
+.view .statbar th:first-child, .view .statbar td:first-child { text-align: left; color: var(--text); }
+.view .statbar th { font-weight: 500; color: var(--dim); }
+.view:has(.statbar) .hint { bottom: 50px; }
+.app.looking .statbar { opacity: 0.35; pointer-events: none; }

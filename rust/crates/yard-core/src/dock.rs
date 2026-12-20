@@ -208,6 +208,25 @@ pub fn shipyard_room(min: [i32; 3], max: [i32; 3], anchor: [i32; 3], orientation
     (lo, hi, along)
 }
 
+/// The station's x, y and z axes as directions of a design docked on a
+/// shipyard anchor with this orientation: which way the station's up, say,
+/// points among the design's own blocks.
+pub fn shipyard_station_axes(orientation: u8) -> [[i8; 3]; 3] {
+    let dock = Dock {
+        rail: Piece { pos: Pos::new(0, 0, 0), ty: SHIPYARD_ANCHOR, orientation },
+        docker: Piece { pos: Pos::new(0, 0, 0), ty: crate::edit::CORE_TYPE, orientation: 0 },
+        turret: NO_TURN,
+        moved: Placement::SAME,
+        rotated: false,
+    };
+    let back = dock.at_rest().back();
+    [0, 1, 2].map(|axis| {
+        let mut unit = [0.0f32; 3];
+        unit[axis] = 1.0;
+        turned(&back.turn, unit).map(|v| v.round() as i8)
+    })
+}
+
 impl Dock {
     /// Where the docked entity's blocks are in the parent's coordinates, with
     /// the turret turn and rail movement the blueprint was saved with.
@@ -396,6 +415,25 @@ mod tests {
             turret: NO_TURN,
             moved: Placement::SAME,
             rotated: false,
+        }
+    }
+
+    #[test]
+    fn the_stations_axes_are_told_as_the_docked_design_has_them() {
+        // Every anchor orientation gives three axes at right angles, one block long each.
+        for orientation in 0..24u8 {
+            let axes = shipyard_station_axes(orientation);
+            for axis in axes {
+                assert_eq!(axis.iter().map(|v| i32::from(*v).abs()).sum::<i32>(), 1, "{orientation}: {axes:?}");
+            }
+            let used: std::collections::BTreeSet<usize> = axes.iter().map(|a| a.iter().position(|v| *v != 0).unwrap()).collect();
+            assert_eq!(used.len(), 3, "{orientation}: {axes:?}");
+        }
+        // The room's tested axis is the station's axis as the design has it.
+        for orientation in [12u8, 13, 14, 15] {
+            let (_, _, along) = shipyard_room([-10, -5, -20], [11, 6, 21], [0, 0, 0], orientation, 0);
+            let axis = shipyard_station_axes(orientation)[0];
+            assert_eq!(along.map(usize::from), axis.iter().position(|v| *v != 0));
         }
     }
 

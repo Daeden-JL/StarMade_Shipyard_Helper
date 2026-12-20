@@ -80,6 +80,9 @@ pub struct Look<'a> {
     pub color: [u8; 3],
     /// Glass and the like: drawn blended, and does not hide what is behind it.
     pub transparent: bool,
+    /// Faded out so what is behind it shows: drawn blended, at an opacity
+    /// the renderer is given, and hidden only by others that are faded too.
+    pub ghost: bool,
     pub geom: &'a Geom,
     /// Texture tile per side of the block itself, in the game's slot order:
     /// front, back, top, bottom, right, left. [`NO_TILE`] where there is none.
@@ -180,6 +183,8 @@ pub trait Looks {
 
 /// Opacity of see-through blocks.
 const GLASS_ALPHA: u8 = 110;
+/// What faded blocks carry in place of an opacity: the renderer puts its own there.
+pub const GHOST_ALPHA: u8 = 1;
 
 /// Light by face direction, so shapes read without any lighting in the shader:
 /// brightest from above, darker below, front a little brighter than back.
@@ -201,7 +206,7 @@ pub fn build_segment(entity: &Entity, key: (i32, i32, i32), looks: &impl Looks) 
         let pos = Entity::position(key, index);
         let local = [index as i32 % SEG, (index as i32 / SEG) % SEG, index as i32 / (SEG * SEG)];
         let look = looks.look(block);
-        let mesh = if look.transparent { &mut out.translucent } else { &mut out.opaque };
+        let mesh = if look.transparent || look.ghost { &mut out.translucent } else { &mut out.opaque };
         for face in &look.geom.faces {
             if let Some(side) = face.side {
                 let d = SIDE_DIRS[side];
@@ -216,7 +221,8 @@ pub fn build_segment(entity: &Entity, key: (i32, i32, i32), looks: &impl Looks) 
                     let other = looks.look(neighbour);
                     let covers = other.geom.fills(opposite(side));
                     // Glass hides glass of its own kind, but nothing else.
-                    if covers && (!other.transparent || neighbour.ty() == block.ty()) {
+                    // What is faded hides nothing but its own kind: faded blocks read as one mass.
+                    if covers && if look.ghost { other.ghost } else { !other.ghost && (!other.transparent || neighbour.ty() == block.ty()) } {
                         continue;
                     }
                 }
@@ -230,7 +236,7 @@ pub fn build_segment(entity: &Entity, key: (i32, i32, i32), looks: &impl Looks) 
 fn push_face(mesh: &mut Mesh, pos: Pos, face: &crate::shape::Face, look: &Look<'_>, orientation: u8) {
     // A slanted face takes the texture of the side it mostly points at.
     let side = face.side.unwrap_or_else(|| side_of(face.normal));
-    let color = [look.color[0], look.color[1], look.color[2], if look.transparent { GLASS_ALPHA } else { 255 }];
+    let color = [look.color[0], look.color[1], look.color[2], if look.ghost { GHOST_ALPHA } else if look.transparent { GLASS_ALPHA } else { 255 }];
     let light = (light(face.normal) * 255.0) as u8;
     let base = mesh.vertices.len() as u32;
     let position = |c: &[f32; 3]| [pos.x as f32 + c[0] - 0.5, pos.y as f32 + c[1] - 0.5, pos.z as f32 + c[2] - 0.5];
@@ -312,6 +318,7 @@ mod tests {
             Look {
                 color: [200, 200, 200],
                 transparent: block.ty() == GLASS,
+                ghost: false,
                 geom: if block.ty() == SLAB { &self.slab } else { &self.cube },
                 // A computer: its own front, back, top, bottom, right, left tiles.
                 // A rail docker: arrow side, underside, and one tile for the rest.

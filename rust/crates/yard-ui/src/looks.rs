@@ -21,6 +21,8 @@ const TYPES: usize = 2048;
 struct TypeLook {
     color: [u8; 3],
     transparent: bool,
+    /// Faded out for now, to show what it hides.
+    ghost: bool,
     shape: Shape,
     slab: u8,
     tiles: [u16; 6],
@@ -45,6 +47,16 @@ struct ModelLook {
 
 /// Tiles per texture sheet.
 const TILES_PER_PAGE: i32 = 256;
+
+/// Which blocks are faded out to show what they hide.
+#[derive(Clone, Copy)]
+pub enum Fade<'a> {
+    Nothing,
+    /// Armour, in every shape.
+    Hull,
+    /// Every type but these.
+    AllBut(&'a HashSet<u16>),
+}
 
 /// What placing needs to know about a block type.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,13 +86,15 @@ pub struct BlockLooks {
     /// The block types filed under the game's hulls (armour and glass) or
     /// lights: what a brush limited to armour and lights may paint.
     armor_or_light: HashSet<u16>,
+    /// Armour, in every shape.
+    hull: HashSet<u16>,
 }
 
 impl Default for BlockLooks {
     fn default() -> Self {
         Self {
             types: vec![
-                TypeLook { color: UNKNOWN_COLOUR, transparent: false, shape: Shape::Cube, slab: 0, tiles: [NO_TILE; 6], sides: 1, rule: TexRule::Upright, model: None, model_on: None, door: false, on_texture: false };
+                TypeLook { color: UNKNOWN_COLOUR, transparent: false, ghost: false, shape: Shape::Cube, slab: 0, tiles: [NO_TILE; 6], sides: 1, rule: TexRule::Upright, model: None, model_on: None, door: false, on_texture: false };
                 TYPES
             ],
             shapes: ShapeSet::new(),
@@ -92,6 +106,7 @@ impl Default for BlockLooks {
             variants: HashMap::new(),
             families: HashMap::new(),
             armor_or_light: HashSet::new(),
+            hull: HashSet::new(),
         }
     }
 }
@@ -136,7 +151,7 @@ impl BlockLooks {
                     Shape::Rail => TexRule::Turned,
                     _ => TexRule::Upright,
                 };
-                *slot = TypeLook { color: b.color, transparent: b.transparent, shape: b.shape, slab: b.slab, tiles, sides: b.sides, rule, model: b.model, model_on: b.model_on, door: b.links.is(links::flag::DOOR), on_texture: b.links.is(links::flag::ON_TEXTURE) };
+                *slot = TypeLook { color: b.color, transparent: b.transparent, ghost: false, shape: b.shape, slab: b.slab, tiles, sides: b.sides, rule, model: b.model, model_on: b.model_on, door: b.links.is(links::flag::DOOR), on_texture: b.links.is(links::flag::ON_TEXTURE) };
             }
             let faces_matter = b.shape == Shape::Cube && (b.slab > 0 || b.sides == 6);
             self.kinds.insert(b.id, Kind { shape: b.shape, slab: b.slab, faces_matter, active: b.active });
@@ -145,6 +160,9 @@ impl BlockLooks {
             let base = if b.base != 0 { b.base } else { b.id };
             self.variants.insert((base, b.shape, b.slab), b.id);
             self.families.insert(b.id, (base, b.shape, b.slab));
+            if b.category == "General/Hulls" || b.category.starts_with("General/Hulls/") {
+                self.hull.insert(b.id);
+            }
             if ["General/Hulls", "General/Light"].iter().any(|c| b.category == *c || b.category.starts_with(&format!("{c}/"))) {
                 self.armor_or_light.insert(b.id);
             }
@@ -155,6 +173,25 @@ impl BlockLooks {
     /// from the set are drawn as cubes.
     pub fn load_models(&mut self, set: ModelSet) {
         self.models = set.models.into_iter().map(|model| ModelLook { model, turns: std::array::from_fn(|_| OnceCell::new()) }).collect();
+    }
+
+    /// Fades the block types asked for, and shows the rest as they are.
+    /// Returns whether anything changed: the view is to be drawn anew then.
+    pub fn fade(&mut self, what: Fade<'_>) -> bool {
+        let mut changed = false;
+        let hull = &self.hull;
+        for (ty, look) in self.types.iter_mut().enumerate() {
+            let id = ty as u16;
+            let ghost = id != yard_core::edit::CORE_TYPE
+                && match what {
+                    Fade::Nothing => false,
+                    Fade::Hull => hull.contains(&id),
+                    Fade::AllBut(keep) => !keep.contains(&id),
+                };
+            changed |= look.ghost != ghost;
+            look.ghost = ghost;
+        }
+        changed
     }
 
     /// How many texture sheets the loaded blocks and models draw from.
@@ -259,7 +296,7 @@ impl Looks for BlockLooks {
             if t.door {
                 // The game does not draw a door that stands open, and what
                 // is behind it shows.
-                return Look { color: t.color, transparent: true, geom: &self.nothing, tiles: t.tiles, sides: t.sides, rule: t.rule };
+                return Look { color: t.color, transparent: true, ghost: false, geom: &self.nothing, tiles: t.tiles, sides: t.sides, rule: t.rule };
             }
             if t.on_texture {
                 t.tiles = t.tiles.map(|tile| if tile == NO_TILE { tile } else { tile + 1 });
@@ -273,6 +310,7 @@ impl Looks for BlockLooks {
                 color: t.color,
                 // Up close the game draws these models solid, whatever the block's own setting.
                 transparent: false,
+                ghost: t.ghost,
                 geom: look.turns[turn].get_or_init(|| look.model.geom(turn)),
                 tiles: t.tiles,
                 sides: t.sides,
@@ -282,6 +320,7 @@ impl Looks for BlockLooks {
         Look {
             color: t.color,
             transparent: t.transparent,
+            ghost: t.ghost,
             geom: self.shapes.geom(t.shape, t.slab, block.orientation()),
             tiles: t.tiles,
             sides: t.sides,

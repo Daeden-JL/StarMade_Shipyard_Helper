@@ -55,6 +55,8 @@ in float v_light;
 flat in vec3 v_tile;
 uniform float u_edges;
 uniform float u_pages;
+// How solid faded blocks are drawn, 0 to 1.
+uniform float u_fade;
 uniform sampler2DArray u_atlas;
 out vec4 o_color;
 void main() {
@@ -73,6 +75,11 @@ void main() {
         if (t.a < 0.25) discard; // the holes in grates and plants
         base = vec4(t.rgb, v_color.a < 0.99 ? clamp(t.a, 0.3, 0.85) : 1.0);
         strength = 0.12;
+    }
+    // Faded blocks carry next to no opacity of their own.
+    if (v_color.a < 0.006) {
+        if (u_fade < 0.004) discard;
+        base.a = u_fade;
     }
     vec2 d = min(v_uv, 1.0 - v_uv);
     float edge = min(d.x, d.y);
@@ -207,6 +214,9 @@ pub struct Renderer {
     gl: Gl,
     mvp: WebGlUniformLocation,
     edges: WebGlUniformLocation,
+    fade: Option<WebGlUniformLocation>,
+    /// How solid faded blocks are drawn, 0 to 1.
+    pub fade_opacity: f32,
     pages: WebGlUniformLocation,
     /// Texture sheets that are loaded and may be drawn from; 0 until all are in.
     atlas_pages: u32,
@@ -231,6 +241,7 @@ impl Renderer {
         gl.use_program(Some(&program));
         let mvp = gl.get_uniform_location(&program, "u_mvp").ok_or("shader has no u_mvp")?;
         let edges = gl.get_uniform_location(&program, "u_edges").ok_or("shader has no u_edges")?;
+        let fade_at = gl.get_uniform_location(&program, "u_fade");
         let pages = gl.get_uniform_location(&program, "u_pages").ok_or("shader has no u_pages")?;
         if let Some(atlas) = gl.get_uniform_location(&program, "u_atlas") {
             gl.uniform1i(Some(&atlas), 0);
@@ -244,6 +255,8 @@ impl Renderer {
             gl,
             mvp,
             edges,
+            fade: fade_at,
+            fade_opacity: 0.2,
             pages,
             atlas_pages: 0,
             groups: Vec::new(),
@@ -410,6 +423,7 @@ impl Renderer {
         let view = self.camera.matrix(width as f32 / height as f32);
         let place = |placed: &Mat4| gl.uniform_matrix4fv_with_f32_array(Some(&self.mvp), false, &multiply(&view, placed));
         gl.uniform1f(Some(&self.pages), self.atlas_pages as f32);
+        gl.uniform1f(self.fade.as_ref(), self.fade_opacity);
 
         let draw = |b: &Buffers, mode: u32| {
             gl.bind_vertex_array(Some(&b.vao));

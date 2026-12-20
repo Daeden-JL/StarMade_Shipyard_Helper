@@ -8,6 +8,7 @@ mod gl;
 mod looks;
 mod panel;
 mod preview;
+mod syspanel;
 mod work;
 
 use leptos::prelude::*;
@@ -193,6 +194,35 @@ pub fn Shipyard() -> impl IntoView {
             }
         });
     };
+    // The designs the game's shipyards have loaded right now: the shipyard,
+    // the station's name, the design's name there and its unique name, and
+    // the design here that is linked to it.
+    let loaded_now = move || {
+        game_yards.with(|yards| {
+            yards
+                .iter()
+                .filter(|y| y.state == yard_core::api::YardState::Loaded)
+                .filter_map(|y| {
+                    let uid = y.loaded.as_ref()?;
+                    let held = y.designs.iter().find(|d| d.uid == *uid)?;
+                    Some((y.id.clone(), y.station.clone(), held.name.clone(), held.uid.clone(), held.design.clone()))
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    // Opens the design a shipyard has loaded: the design here that is linked
+    // to it, or a new one made from it. With several shipyards loaded, the
+    // first whose design is not the one on screen already.
+    let open_loaded = move || {
+        let on_screen = ctx.current.with_untracked(|c| c.as_ref().map(|s| s.id.clone()));
+        let loaded = loaded_now();
+        let pick = loaded.iter().find(|l| l.4.is_none() || l.4 != on_screen).or(loaded.first()).cloned();
+        match pick {
+            Some((_, _, _, _, Some(id))) => ctx.open_design(id, true),
+            Some((yard, _, _, uid, None)) => bring(yard, uid),
+            None => ctx.say("No shipyard in the game has a design loaded right now."),
+        }
+    };
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let new_name = RwSignal::new(String::new());
 
@@ -213,7 +243,10 @@ pub fn Shipyard() -> impl IntoView {
             // editor works all the same.
             let models = api::models().await.unwrap_or_default();
             match api::catalog().await {
-                Ok(blocks) => ctx.load_catalog(blocks, models),
+                Ok(blocks) => {
+                    ctx.load_catalog(blocks, models);
+                    ctx.load_sys_rules();
+                }
                 Err(e) => {
                     ctx.fail(e);
                     return;
@@ -261,6 +294,12 @@ pub fn Shipyard() -> impl IntoView {
             }
             if tool != Tool::Stretch {
                 ctx.release_stretch_saving();
+            }
+            // The System generator shows its plan, and fades what it was told to, only while it is in hand.
+            if tool == Tool::Systems {
+                ctx.sys_changed();
+            } else if was == Some(Tool::Systems) {
+                ctx.sys_left();
             }
         }
         tool
@@ -467,6 +506,7 @@ pub fn Shipyard() -> impl IntoView {
             "9" => ctx.tool.set(Tool::Clone),
             "0" => ctx.tool.set(Tool::Stretch),
             "b" => ctx.tool.set(Tool::Bay),
+            "g" => ctx.tool.set(Tool::Systems),
             // The game's activate key.
             "r" => ctx.use_under_pointer(),
             // As in the game's build mode: C selects the block looked at, V
@@ -502,9 +542,9 @@ pub fn Shipyard() -> impl IntoView {
 
     // A 3D model waiting for the player to say how to turn it into blocks.
     let import = RwSignal::new(None::<(String, Vec<u8>)>);
-    let (size, solid, up, quarter, mirror) = (RwSignal::new(64u32), RwSignal::new(true), RwSignal::new("auto".to_string()), RwSignal::new(0u8), RwSignal::new(false));
+    let (size, solid, up, quarter, mirror) = (RwSignal::new(64u32), RwSignal::new(false), RwSignal::new("auto".to_string()), RwSignal::new(0u8), RwSignal::new(false));
     let large = move || size.get() > 512;
-    let shell = RwSignal::new(1u8);
+    let shell = RwSignal::new(2u8);
     let straighten = RwSignal::new(true);
     let find_turrets = RwSignal::new(true);
     // Whether the preview outlines the turrets and barrels the import would dock.
@@ -559,6 +599,8 @@ pub fn Shipyard() -> impl IntoView {
     // stand, made again a moment after any of them changes.
     let preview_holder = NodeRef::<leptos::html::Div>::new();
     let preview_note = RwSignal::new(String::new());
+    // The model's width, height and length in its file's own units, once a preview has measured it.
+    let model_size = RwSignal::new(None::<[f64; 3]>);
     let preview_turn = StoredValue::new(0u32);
     // The file, size and turning the view was last framed for: any other
     // change of settings leaves the view where the player turned it.
@@ -579,6 +621,7 @@ pub fn Shipyard() -> impl IntoView {
         let Some(file) = import.with(|i| i.as_ref().map(|(name, bytes)| (name.clone(), bytes.len(), size.get(), up.get(), quarter.get()))) else {
             preview::clear();
             preview_framed.set_value(None);
+            model_size.set(None);
             return;
         };
         let choices = api::ImportChoices { longest: size.get(), solid: solid.get(), shell: shell.get(), up: up.get(), turn: quarter.get(), mirror: mirror.get(), smooth: false, step: 1, station: false, straighten: straighten.get(), turrets: find_turrets.get(), shapes: shapes.get() };
@@ -597,7 +640,10 @@ pub fn Shipyard() -> impl IntoView {
                         return;
                     }
                     let frame = preview_framed.get_value().as_ref() != Some(&file);
-                    let shown = got.and_then(|(sment, longest)| ctx.show_import_preview(&sment, frame, outline).map(|counts| (counts, longest)));
+                    let shown = got.and_then(|(sment, longest, own)| {
+                        model_size.set(own);
+                        ctx.show_import_preview(&sment, frame, outline).map(|counts| (counts, longest))
+                    });
                     match shown {
                         Ok(((blocks, turrets, barrels), longest)) => {
                             preview_framed.set_value(Some(file));
@@ -1077,6 +1123,9 @@ pub fn Shipyard() -> impl IntoView {
                       <div class="preview">
                         <div class="preview-view" node_ref=preview_holder></div>
                         <p class="empty">{move || preview_note.get()}</p>
+                        <p class="empty forward-key" title="Forward in the game is +Z: where the ship flies when you push forward, and where its core faces. If the arrow points out of the model's side or back, change \"Turn the nose\" until it leaves through the nose.">
+                            <span class="arrow">"→"</span>" The green arrow points forward in the game, and the green frame is the front end. Use \"Turn the nose\" if that is not the model's nose."
+                        </p>
                       </div>
                       <div class="options">
                         <h2>{move || if into.get() { "Add a 3D model to the design" } else if as_station.get() { "Make a station from a 3D model" } else { "Make a ship from a 3D model" }}</h2>
@@ -1105,6 +1154,28 @@ pub fn Shipyard() -> impl IntoView {
                                        event_target::<web_sys::HtmlInputElement>(&ev).set_value(&n.to_string());
                                    }/>
                         </label>
+                        {move || model_size.get().map(|own| {
+                            let widest = own.iter().copied().fold(0.0, f64::max);
+                            if widest <= 0.0 {
+                                return ().into_any();
+                            }
+                            // The sides the ship gets at the length asked for, as the import cuts them.
+                            let scale = f64::from(size.get()) / widest;
+                            let [w, h, l] = own.map(|side| ((side * scale - 1e-6).ceil() as u32).clamp(1, size.get()));
+                            let side = |n: f64| if n >= 100.0 { format!("{n:.0}") } else if n >= 10.0 { format!("{n:.1}") } else { format!("{n:.2}") };
+                            let as_is = widest.round() as u32;
+                            let fits = (4.0..=8192.0).contains(&widest.round());
+                            view! {
+                                <p class="empty model-size">
+                                    {format!("The ship will be {w} wide, {h} high and {l} long, in blocks. In its file the model is {} x {} x {}. ", side(own[0]), side(own[1]), side(own[2]))}
+                                    {if fits {
+                                        view! { <button title="Sets the length so that one unit of the file is one block (a block is one metre)" disabled=move || size.get() == as_is on:click=move |_| size.set(as_is)>{format!("Use the file's size: {as_is} blocks")}</button> }.into_any()
+                                    } else {
+                                        view! { <span>"That is outside the 4 to 8192 blocks a ship can be long, so the length is yours to choose."</span> }.into_any()
+                                    }}
+                                </p>
+                            }.into_any()
+                        })}
                         <Show when=large>
                             <p class="empty">
                                 "A large ship takes a while to cut and can be millions of blocks even hollow (a hull 4096 long came to about 11 million). Results over 40 million blocks are refused."
@@ -1186,6 +1257,7 @@ pub fn Shipyard() -> impl IntoView {
             <header class="bar">
                 <button class="ghost" class:current=move || left_open.get() title="Show or hide the designs panel. Tab hides and shows both panels."
                         on:click=move |_| set_left(!left_open.get_untracked())>"☰"</button>
+                <img class="logo" src="/logo.svg" alt="" width="24" height="24"/>
                 <h1>"Shipyard"</h1>
                 <div class="menu-back" class:hidden=move || menu.get().is_none() on:click=move |_| menu.set(None)></div>
                 // What "Replace..." under the design's name opens.
@@ -1246,6 +1318,20 @@ pub fn Shipyard() -> impl IntoView {
                     <chat::Assistant ctx/>
                 </Show>
                 <span class="status" class:error=move || status.get().1 title=move || status.get().0>{move || status.get().0}</span>
+                <Show when=move || !loaded_now().is_empty()>
+                    <button class="primary" disabled=move || { let on = current.get().map(|s| s.id); loaded_now().iter().all(|l| l.4.is_some() && l.4 == on) }
+                            title=move || {
+                                let on = current.get().map(|s| s.id);
+                                let all = loaded_now();
+                                if all.iter().all(|l| l.4.is_some() && l.4 == on) {
+                                    return "The design loaded in the shipyard is the one open here.".to_string();
+                                }
+                                let names: Vec<String> = all.iter().map(|l| format!("\"{}\" in the shipyard of {}", l.2, l.1)).collect();
+                                let how = if all.iter().any(|l| l.4.is_none()) { " A design that is not here yet is brought over as a new design of yours and kept in step with the shipyard's." } else { "" };
+                                format!("Open the design the game's shipyard has loaded right now: {}.{how}", names.join(", "))
+                            }
+                            on:click=move |_| open_loaded()>"Open shipyard design"</button>
+                </Show>
                 <button class="ghost game" class:away=move || ctx.game.get().seconds_ago.is_none_or(|s| s > 45)
                         title="How to get a shipyard of the game onto this page, step by step"
                         on:click=move |_| guide.set(true)>
@@ -1276,23 +1362,27 @@ pub fn Shipyard() -> impl IntoView {
                                 };
                                 let yard_id = y.id.clone();
                                 let none = y.designs.is_empty();
+                                let loaded_uid = y.loaded.clone().filter(|_| y.state == YardState::Loaded);
                                 view! {
                                     <div class="game-yard">
                                         <div class="yard-name">{format!("{} · shipyard at {}, {}, {}", y.station, y.at[0], y.at[1], y.at[2])} <small>{format!(" ({state})")}</small></div>
                                         {none.then(|| view! { <div class="empty yard-name">"It holds no design. Make one at its computer in the game, or open a design here and link it."</div> })}
                                         {y.designs.into_iter().map(|d| {
                                             let (yard, uid) = (yard_id.clone(), d.uid.clone());
+                                            // The design the shipyard has loaded right now stands out.
+                                            let loaded = loaded_uid.as_deref() == Some(d.uid.as_str());
+                                            let tag = loaded.then(|| view! { <small class="loaded-now" title="The shipyard has this design loaded right now">" loaded"</small> });
                                             match d.design.clone() {
                                                 Some(id) => view! {
                                                     <div class="yard-design">
-                                                        <span>{d.name.clone()}</span>
-                                                        <button title="Open the design here that is linked to it" on:click=move |_| ctx.open_design(id.clone(), true)>"Open"</button>
+                                                        <span>{d.name.clone()}{tag}</span>
+                                                        <button class:primary=loaded title="Open the design here that is linked to it" on:click=move |_| ctx.open_design(id.clone(), true)>"Open"</button>
                                                     </div>
                                                 }.into_any(),
                                                 None => view! {
                                                     <div class="yard-design">
-                                                        <span>{d.name.clone()}</span>
-                                                        <button title="Make a design here from the shipyard's, yours, and keep the two in step from then on"
+                                                        <span>{d.name.clone()}{tag}</span>
+                                                        <button class:primary=loaded title="Make a design here from the shipyard's, yours, and keep the two in step from then on"
                                                                 on:click=move |_| bring(yard.clone(), uid.clone())>"Bring here"</button>
                                                     </div>
                                                 }.into_any(),
@@ -1358,6 +1448,7 @@ pub fn Shipyard() -> impl IntoView {
                     <Show when=move || ctx.looking.get()>
                         <div class="crosshair"></div>
                     </Show>
+                    <syspanel::StatsBar ctx/>
                     <Show when=move || current.get().is_some() && ctx.entity_path.get() != work::WHOLE>
                         <panel::BrushPanel ctx/>
                     </Show>
@@ -1425,6 +1516,12 @@ fn YardLink(ctx: Ctx) -> impl IntoView {
                             let over: Vec<String> = (0..6).filter(|s| room.over[*s] > 0)
                                 .map(|s| format!("{} past the {} end", room.over[s], sides[s])).collect();
                             let size = [0, 1, 2].map(|i| room.max[i] - room.min[i] + 1);
+                            // How the design lies in the station: where each of the station's axes points among its blocks.
+                            let toward = |axis: [i8; 3]| axis.iter().position(|v| *v != 0).map(|a| format!("{}{}", if axis[a] > 0 { "+" } else { "-" }, ["X", "Y", "Z"][a]));
+                            let lies = match (toward(room.station[0]), toward(room.station[1]), toward(room.station[2])) {
+                                (Some(x), Some(y), Some(z)) => Some(format!("Anchor: at the design's core, orientation {}. The station's up (+Y) is the design's {y}; its +X is the design's {x} and its +Z the design's {z}.", room.orientation)),
+                                _ => None,
+                            };
                             let too_big = !over.is_empty();
                             let fits = match (too_big, room.axis) {
                                 (true, _) => format!("Too big for the shipyard: {} (blocks of the main entity).", over.join(", ")),
@@ -1432,12 +1529,13 @@ fn YardLink(ctx: Ctx) -> impl IntoView {
                                 (false, None) => "Fits the shipyard.".to_string(),
                             };
                             view! {
-                                <label class="check" title="Draws the room the shipyard's arcs span around this design, placed as the game docks it: the core in the shipyard's anchor block. A side the design sticks out of is crossed in red. Shown on the main entity and on the whole design.">
+                                <label class="check" title="Draws the room the shipyard's arcs span around this design, placed as the game docks it: the core in the shipyard's anchor block. A side the design sticks out of is crossed in red. The anchor is boxed in orange at the core, with arrows for the station's axes: X red, Y (up) green, Z blue. Shown on the main entity and on the whole design.">
                                     <input type="checkbox" prop:checked=move || ctx.yard_outline.get()
                                            on:change=move |ev| { ctx.yard_outline.set(event_target_checked(&ev)); ctx.refresh_overlay(); ctx.redraw(); }/>
                                     {format!("Show the shipyard's room ({} x {} x {})", size[0], size[1], size[2])}
                                 </label>
                                 <div class="sync" class:waiting=too_big>{fits}</div>
+                                {lies.map(|text| view! { <div class="note">{text}</div> })}
                             }.into_any()
                         }
                         None => view! {

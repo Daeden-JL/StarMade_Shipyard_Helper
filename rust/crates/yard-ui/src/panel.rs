@@ -157,6 +157,7 @@ pub fn BuildPanel(ctx: Ctx) -> impl IntoView {
                 {tool_button(Tool::Clone, "Clone", "9")}
                 {tool_button(Tool::Stretch, "Stretch", "0")}
                 {tool_button(Tool::Bay, "Docking bay", "B")}
+                {tool_button(Tool::Systems, "Systems", "G")}
             </div>
             <Show when=move || ctx.simulating.get()>
                 <div class="trying">
@@ -194,6 +195,9 @@ pub fn BuildPanel(ctx: Ctx) -> impl IntoView {
                 </p>
                 <button disabled=move || ctx.highlight.get().is_none_or(|ty| ty == edit::CORE_TYPE)
                         on:click=move |_| ctx.remove_marked_type()>"Remove block type"</button>
+            </Show>
+            <Show when=move || ctx.tool.get() == Tool::Systems>
+                <div class="systems"><crate::syspanel::SystemsPanel ctx/></div>
             </Show>
             <Show when=move || ctx.tool.get() == Tool::Bay>
                 <h2>"Docking bay"</h2>

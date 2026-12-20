@@ -138,6 +138,30 @@ pub struct Voxels {
     pub notes: Vec<String>,
 }
 
+/// How large the model is in the file's own units, along the ship's x
+/// (width), y (height) and z (length) once it is stood up and turned as the
+/// options say. A model made of blocks is measured in blocks. Nothing for a
+/// model with no points to measure.
+pub fn measure(model: &Model, options: &Options) -> Option<[f64; 3]> {
+    let axes = Axes::new(options.up.unwrap_or(model.up), options.turn, options.mirror);
+    let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let mut take = |p: V3| {
+        for i in 0..3 {
+            low[i] = low[i].min(p[i]);
+            high[i] = high[i].max(p[i]);
+        }
+    };
+    let mut cells = 0.0;
+    match &model.blocks {
+        Some(blocks) => {
+            cells = 1.0;
+            blocks.cells.iter().for_each(|(at, _)| take(axes.cell(*at).map(|v| v as f64)));
+        }
+        None => model.triangles.iter().flat_map(|t| t.corners).filter(|c| c.iter().all(|v| v.is_finite())).for_each(|c| take(axes.point(wide(c)))),
+    }
+    (low[0] <= high[0]).then(|| [0, 1, 2].map(|i| high[i] - low[i] + cells))
+}
+
 /// Turns a model into blocks. See [`Options`] for the choices and the axes
 /// of the result.
 pub fn voxelize(model: &Model, options: &Options) -> Result<Voxels> {

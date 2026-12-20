@@ -39,7 +39,7 @@ pub use files::Files;
 pub use model::{Blocks, Model, Paint, Part, Texture, Triangle, Up, MAX_BLOCKS, MAX_TRIANGLES};
 pub use turrets::{find_turrets, turret_groups, Turret};
 pub use smooth::SAMPLES;
-pub use voxel::{voxelize, voxelize_groups, Cell, Options, Voxels, LONGEST_RANGE, MAX_SHELL};
+pub use voxel::{measure, voxelize, voxelize_groups, Cell, Options, Voxels, LONGEST_RANGE, MAX_SHELL};
 
 use error::Result;
 use files::{extension, Source};

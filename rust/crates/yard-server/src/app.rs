@@ -48,6 +48,10 @@ pub struct AppState {
     pub(crate) catalog: Catalog,
     /// The catalog as the client needs it, serialised once.
     catalog_json: Bytes,
+    /// The numbers the game works systems out with, read from its config.
+    systems_json: std::sync::RwLock<Bytes>,
+    /// Where those numbers come from: the game server's config once it has sent it.
+    game_config: crate::gameconfig::GameConfig,
     pub(crate) store: Store,
     pub(crate) sessions: Sessions,
     /// The exchange with a game server's blueprint catalog.
@@ -104,6 +108,10 @@ impl AppState {
             })
             .collect();
         let catalog_json = Bytes::from(serde_json::to_vec(&blocks)?);
+        let game_config = crate::gameconfig::GameConfig::new(&config.starmade_dir, &config.data_dir);
+        let systems = game_config.rules(&catalog);
+        tracing::info!("system rules from {}: {} chambers, speed limit {}", systems.source, systems.chambers.len(), systems.speed_limit);
+        let systems_json = std::sync::RwLock::new(Bytes::from(serde_json::to_vec(&systems)?));
         // Built from the same list the browser gets, so both smooth alike.
         let mut shaper = yard_core::smooth::Shaper::default();
         for b in &blocks {
@@ -126,6 +134,8 @@ impl AppState {
         Ok(Arc::new(Self {
             catalog,
             catalog_json,
+            systems_json,
+            game_config,
             store,
             sessions: Sessions::default(),
             sync,
@@ -156,6 +166,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let files = ServeDir::new(&state.static_dir).fallback(index);
     Router::new()
         .route("/api/catalog", get(catalog))
+        .route("/api/systems", get(systems))
         .route("/api/models", get(models))
         .route("/api/textures/{page}", get(texture_page))
         .route("/api/designs", get(list_designs).post(crate::accounts::upload_design))
@@ -204,6 +215,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/designs/{id}/history/{seq}/copy", post(crate::accounts::copy_version))
         .route("/api/sync", get(sync_info))
         .route("/api/sync/report", post(sync_report))
+        .route("/api/sync/config", get(game_config_print).post(game_config_done))
+        .route("/api/sync/config/{name}", put(game_config_file))
         .route("/api/sync/blueprints", put(sync_receive))
         .route("/api/sync/designs/{id}/file", get(sync_file))
         .route("/api/sync/done", post(sync_done))
@@ -222,6 +235,51 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.0, Json(ErrorBody { error: self.1 })).into_response()
     }
+}
+
+async fn systems(State(state): State<Arc<AppState>>) -> Response {
+    let json = state.systems_json.read().unwrap_or_else(|e| e.into_inner()).clone();
+    ([(header::CONTENT_TYPE, "application/json")], json).into_response()
+}
+
+/// The fingerprint of the game config this shipyard holds, for the game's
+/// agent to tell whether to send its own.
+async fn game_config_print(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+    agent_allowed(&state, &headers)?;
+    Ok(Json(serde_json::json!({ "print": state.game_config.print() })))
+}
+
+/// One file of the game server's config.
+async fn game_config_file(State(state): State<Arc<AppState>>, headers: HeaderMap, UrlPath(name): UrlPath<String>, body: Bytes) -> Result<StatusCode, ApiError> {
+    agent_allowed(&state, &headers)?;
+    if body.len() > crate::gameconfig::MAX_FILE {
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "That is too large for a file of the game's config.".into()));
+    }
+    blocking(move || state.game_config.put(&name, &body).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("The config file was not taken: {e}.")))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ConfigSent {
+    print: String,
+}
+
+/// The game server has sent all of its config: the system numbers are read from it from now on.
+async fn game_config_done(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(sent): Json<ConfigSent>) -> Result<StatusCode, ApiError> {
+    agent_allowed(&state, &headers)?;
+    if sent.print.is_empty() || sent.print.len() > 128 || !sent.print.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "That is not a fingerprint.".into()));
+    }
+    blocking(move || {
+        state.game_config.commit(&state.catalog, &sent.print).map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("The config was not taken: {e}.")))?;
+        let rules = state.game_config.rules(&state.catalog);
+        tracing::info!("system rules now from {}: {} chambers, speed limit {}", rules.source, rules.chambers.len(), rules.speed_limit);
+        let json = serde_json::to_vec(&rules).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        *state.systems_json.write().unwrap_or_else(|e| e.into_inner()) = Bytes::from(json);
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn catalog(State(state): State<Arc<AppState>>) -> Response {
@@ -979,7 +1037,9 @@ const PREVIEW_LONGEST: u32 = 192;
 /// What a 3D model would become with these settings, as a blueprint file
 /// that is not saved anywhere: for the import dialog to show. A ship longer
 /// than [`PREVIEW_LONGEST`] is shown at that length; the header
-/// `x-yard-preview-longest` says the length it was cut at. Turrets are docked
+/// `x-yard-preview-longest` says the length it was cut at, and
+/// `x-yard-model-size` the model's width, height and length in its file's
+/// own units. Turrets are docked
 /// as the import would dock them, and a station is shown as the ship it is
 /// made from.
 async fn import_preview(State(state): State<Arc<AppState>>, Query(params): Query<ImportParams>, body: Bytes) -> Result<Response, ApiError> {
@@ -989,13 +1049,15 @@ async fn import_preview(State(state): State<Arc<AppState>>, Query(params): Query
     blocking(move || {
         let mut choices = import_choices(&params);
         choices.longest = choices.longest.min(PREVIEW_LONGEST);
-        let (bp, _) = crate::importer::ship_from_model(&state.catalog, &state.shaper, &state.hull_palette, &state.game_version, "Preview", &params.name, &body, &choices, &|_, _| true)
+        let (bp, own) = crate::importer::preview_from_model(&state.catalog, &state.shaper, &state.hull_palette, &state.game_version, &params.name, &body, &choices)
             .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        // The model's own size, for the dialog to offer as the ship's.
+        let own = own.map(|[w, h, l]| format!("{w},{h},{l}")).unwrap_or_default();
         let bytes = bp.to_sment().map_err(|e| {
             tracing::error!("packing a preview: {e}");
             ApiError(StatusCode::INTERNAL_SERVER_ERROR, "The preview could not be made.".into())
         })?;
-        Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::HeaderName::from_static("x-yard-preview-longest"), choices.longest.to_string())], bytes).into_response())
+        Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::HeaderName::from_static("x-yard-preview-longest"), choices.longest.to_string()), (header::HeaderName::from_static("x-yard-model-size"), own)], bytes).into_response())
     })
     .await
 }
@@ -1934,6 +1996,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_game_servers_own_config_sets_the_system_numbers() {
+        let Some((app, state, _cleanup)) = test_app("gameconfig").await else { return };
+        let rules = |body: Vec<u8>| serde_json::from_slice::<yard_core::sysrules::Rules>(&body).unwrap();
+        let (_, _, before) = send(&app, "GET", "/api/systems", None).await;
+        let before = rules(before);
+        assert!(before.source.contains("has not sent"), "{}", before.source);
+        let (_, _, print) = send(&app, "GET", "/api/sync/config", None).await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&print).unwrap()["print"], serde_json::Value::Null);
+
+        let put = |name: &'static str, body: Vec<u8>| {
+            let app = app.clone();
+            async move { app.oneshot(Request::builder().method("PUT").uri(format!("/api/sync/config/{name}")).body(Body::from(body)).unwrap()).await.unwrap().status() }
+        };
+        let cfg = state.game_config.install().join("data/config");
+        // Not the game's config: refused, and the numbers stay.
+        assert_eq!(put("BlockConfig.xml", b"<nothing/>".to_vec()).await, StatusCode::NO_CONTENT);
+        assert_eq!(put("BlockTypes.properties", Vec::new()).await, StatusCode::NO_CONTENT);
+        assert_eq!(send(&app, "POST", "/api/sync/config", Some(r#"{"print":"abc"}"#.into())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(put("passwd", Vec::new()).await, StatusCode::BAD_REQUEST);
+
+        for name in ["BlockConfig.xml", "BlockTypes.properties", "blockBehaviorConfig.xml"] {
+            assert_eq!(put(name, std::fs::read(cfg.join(name)).unwrap()).await, StatusCode::NO_CONTENT);
+        }
+        // The server's own file over the game's, and its speed limit.
+        let custom = "<BlockBehavior><Thruster><BasicValues><MaxThrustMassRatio>7.5</MaxThrustMassRatio></BasicValues></Thruster></BlockBehavior>";
+        assert_eq!(put("customBlockBehaviorConfig.xml", custom.as_bytes().to_vec()).await, StatusCode::NO_CONTENT);
+        assert_eq!(put("server.cfg", b"THRUST_SPEED_LIMIT = 123 //fast\n".to_vec()).await, StatusCode::NO_CONTENT);
+        assert_eq!(send(&app, "POST", "/api/sync/config", Some(r#"{"print":"abc123"}"#.into())).await.0, StatusCode::NO_CONTENT);
+
+        let after = rules(send(&app, "GET", "/api/systems", None).await.2);
+        assert_eq!(after.source, "the game server's own config");
+        assert_eq!((after.speed_limit, after.thrust.max_ratio), (123.0, 7.5));
+        assert_eq!(after.thrust.mul, before.thrust.mul);
+        assert_eq!(after.chambers.len(), before.chambers.len());
+        let (_, _, print) = send(&app, "GET", "/api/sync/config", None).await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&print).unwrap()["print"], "abc123");
+    }
+
+    #[tokio::test]
     async fn a_page_left_open_while_the_design_was_idle_stays_in_step() {
         let Some((app, state, _cleanup)) = test_app("idle").await else { return };
         let (status, _, body) = send(&app, "POST", "/api/designs/new", Some(r#"{"name":"Idle Ship"}"#.into())).await;
@@ -2763,6 +2864,9 @@ mod tests {
                 let response = app.oneshot(request).await.unwrap();
                 assert_eq!(response.status(), StatusCode::OK);
                 let longest: u32 = response.headers().get("x-yard-preview-longest").unwrap().to_str().unwrap().parse().unwrap();
+                let own: Vec<f64> = response.headers().get("x-yard-model-size").unwrap().to_str().unwrap().split(',').map(|n| n.parse().unwrap()).collect();
+                assert_eq!(own.len(), 3, "the model's own size is told with the preview");
+                assert!(own.iter().all(|&side| side > 0.0), "{own:?}");
                 (Blueprint::from_sment(&response.into_body().collect().await.unwrap().to_bytes()).unwrap(), longest)
             }
         };
