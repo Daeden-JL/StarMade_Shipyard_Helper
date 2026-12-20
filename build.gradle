@@ -4,7 +4,7 @@ plugins {
 }
 
 group = 'com.starmade.yardhelper'
-version = '0.4.0'
+version = '0.5.0'
 
 java {
     // StarMade 0.304.x itself is Java 21 bytecode, so the mod can be too.
