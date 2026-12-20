@@ -165,6 +165,9 @@ pub enum Tool {
     /// Click a block to take hold of it, then move it with the movement
     /// keys: the blocks round it follow, added or taken away as needed.
     Stretch,
+    /// Click three blocks of a floor (where ships are picked up, where they
+    /// rest, where they are shot out) to lay out a docking bay.
+    Bay,
 }
 
 /// One thing a click can do.
@@ -192,7 +195,33 @@ pub enum Act {
     Core,
     /// Take hold of the block, to stretch the blocks round it.
     Stretch,
+    /// Choose one of the three blocks of a docking bay.
+    Bay,
 }
+
+/// What the builder has chosen of a docking bay so far.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BayChoice {
+    /// The side of the floor the first click was on: the side ships dock on.
+    pub facing: Option<[i32; 3]>,
+    /// Where ships are picked up, where they rest, where they are shot out.
+    pub points: [Option<Pos>; 3],
+    /// Which of the three the next click chooses.
+    pub next: usize,
+    pub dock_bend: bool,
+    pub launch_bend: bool,
+    pub pickup: bool,
+    pub button: bool,
+}
+
+impl Default for BayChoice {
+    fn default() -> Self {
+        BayChoice { facing: None, points: [None; 3], next: 0, dock_bend: false, launch_bend: false, pickup: true, button: true }
+    }
+}
+
+/// The three blocks of a bay, as the panel names them.
+pub const BAY_POINTS: [&str; 3] = ["Pickup", "Resting place", "Launch point"];
 
 /// What the movement keys move while a turret box is being chosen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -412,6 +441,8 @@ pub struct PartInfo {
     pub range: (f32, f32),
     /// As saved it sits inside other blocks, so nothing stops it moving.
     pub overlapping: bool,
+    /// How many of its blocks sit inside other parts as saved.
+    pub embedded: usize,
     /// It hangs from a turret axis.
     pub axis: bool,
 }
@@ -477,6 +508,7 @@ impl Tool {
             (Tool::Turret, _) => "Click two blocks to mark the corners of the part to cut out as a turret; right-click blocks in the box (as many as the brush takes) to leave them on the ship, or take them back, Shift+right-click for the whole section of touching blocks",
             (Tool::Smooth, _) => "Click to bevel the edges of steps in the brush with wedges, right-click to turn wedges back into whole blocks",
             (Tool::Use, _) => "Click a button, a switch, a door or a light to use it as in the game (R). Nothing in the design changes",
+            (Tool::Bay, _) => "Click three blocks of one floor: where ships are picked up, where they rest and where they are shot out. Then Build the bay on the right",
             (Tool::Stretch, _) => "Click a block to take hold of it, then move it with W A S D E Q: the blocks round it stretch after it or cave in. Escape lets go",
             (Tool::Clone, _) => "Copy the docked entity on screen: choose on the right what it replaces, or where its new rail goes, then click the cell for the rail (Shift-click the space in front of a block); Enter confirms, Escape cancels",
         }
@@ -498,6 +530,7 @@ impl Tool {
             Tool::Core => (!right).then_some(Act::Core),
             Tool::Clone => (!right).then_some(Act::Core),
             Tool::Stretch => (!right).then_some(Act::Stretch),
+            Tool::Bay => (!right).then_some(Act::Bay),
         }
     }
 }
@@ -870,6 +903,10 @@ pub struct Ctx {
     /// The two corners of the box being chosen for a turret; the second
     /// once it has been clicked.
     pub turret_box: RwSignal<Option<(Pos, Option<Pos>)>>,
+    /// The docking bay being laid out with the Bay tool.
+    pub bay: RwSignal<BayChoice>,
+    /// What the bay chosen so far comes to, or what is wrong with it: whether it can be built, and the words.
+    pub bay_note: RwSignal<(bool, String)>,
     /// Which side of that box rests on the entity (the game's numbering).
     pub turret_base: RwSignal<u8>,
     /// What the movement keys move while the box is being chosen.
@@ -929,6 +966,8 @@ pub struct Ctx {
     pub versions_open: RwSignal<bool>,
     /// The open design's link to a design in a game shipyard.
     pub yard: RwSignal<Option<YardLinkInfo>>,
+    /// Draw the room the linked shipyard has around the design.
+    pub yard_outline: RwSignal<bool>,
     /// The game's shipyards, while one is being picked to link to.
     pub yards: RwSignal<Option<Vec<GameYard>>>,
     /// The docked entities of the whole-design view, for its panel.
@@ -1020,6 +1059,38 @@ pub const EFFECT_COLOUR: [u8; 3] = [50, 230, 60];
 pub const LIGHT_COLOUR: [u8; 3] = [170, 235, 70];
 pub const CONTROLLED_BY_COLOUR: [u8; 3] = [255, 90, 200];
 
+/// The room a shipyard has, as a box around the design, with each side the
+/// design sticks out of crossed in red. The sides the game does not test
+/// are drawn faint.
+fn draw_yard_room(overlay: &mut Overlay, room: &yard_core::api::YardSpace) {
+    let lo = room.min.map(|c| c as f32 - 0.5);
+    let hi = room.max.map(|c| c as f32 + 0.5);
+    overlay.wire_box(lo, hi, [90, 220, 255, if room.axis.is_some() { 110 } else { 230 }]);
+    for a in 0..3 {
+        if room.axis.is_some_and(|tested| tested as usize != a) {
+            continue;
+        }
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+        for (end, at) in [(0, lo[a]), (1, hi[a])] {
+            let point = |u: f32, v: f32| {
+                let mut p = [0.0; 3];
+                (p[a], p[b], p[c]) = (at, u, v);
+                p
+            };
+            let corners = [point(lo[b], lo[c]), point(hi[b], lo[c]), point(hi[b], hi[c]), point(lo[b], hi[c])];
+            let over = room.over[2 * a + end] > 0;
+            let color = if over { [255, 70, 60, 255] } else { [90, 220, 255, 230] };
+            for i in 0..4 {
+                overlay.line(corners[i], corners[(i + 1) % 4], color);
+            }
+            if over {
+                overlay.line(corners[0], corners[2], color);
+                overlay.line(corners[1], corners[3], color);
+            }
+        }
+    }
+}
+
 impl Ctx {
     pub fn new() -> Self {
         Self {
@@ -1067,6 +1138,8 @@ impl Ctx {
             rail_move: RwSignal::new(None),
             rails_to_move: RwSignal::new(Vec::new()),
             turret_box: RwSignal::new(None),
+            bay: RwSignal::new(BayChoice::default()),
+            bay_note: RwSignal::new((false, String::new())),
             turret_base: RwSignal::new(3),
             turret_grab: RwSignal::new(Grab::Nothing),
             turret_docker: RwSignal::new(None),
@@ -1095,6 +1168,7 @@ impl Ctx {
             viewing: RwSignal::new(None),
             versions_open: RwSignal::new(false),
             yard: RwSignal::new(None),
+            yard_outline: RwSignal::new(false),
             yards: RwSignal::new(None),
             parts: RwSignal::new(Vec::new()),
             poses: RwSignal::new(Default::default()),
@@ -1364,6 +1438,10 @@ impl Ctx {
             }
             if self.yard.with_untracked(|old| *old != link) {
                 self.yard.set(link);
+                if self.yard_outline.get_untracked() {
+                    self.refresh_overlay();
+                    self.redraw();
+                }
             }
             if picking {
                 if let Ok(list) = api::game_yards().await {
@@ -1394,6 +1472,18 @@ impl Ctx {
                     self.yard.set(link);
                     self.say("Linked. Changes move while the design is loaded in its shipyard.");
                 }
+                Err(e) => self.fail(e),
+            }
+        });
+    }
+
+    /// Has the design on screen take the place of the shipyard design it is
+    /// linked to, loaded there or not.
+    pub fn push_yard(self) {
+        let Some(id) = self.current.with_untracked(|c| c.as_ref().map(|s| s.id.clone())) else { return };
+        spawn_local(async move {
+            match api::push_yard(&id).await {
+                Ok(()) => self.say("This design will replace the one in the shipyard as soon as the game's catalog has it and the shipyard has nothing loaded."),
                 Err(e) => self.fail(e),
             }
         });
@@ -1638,6 +1728,7 @@ impl Ctx {
                         track: (part.track.back.len() as i32, part.track.ahead.len() as i32),
                         range: part.range(),
                         overlapping: part.overlapping,
+                        embedded: part.embedded,
                         axis: part.dock.as_ref().is_some_and(|d| d.rail.ty == yard_core::dock::TURRET_AXIS),
                     });
                     // Where it was moved to before the view was left.
@@ -1669,6 +1760,10 @@ impl Ctx {
         self.unplaced.set(unplaced);
         self.history.set(None);
         self.selected.set(None);
+        if self.entity_path.get_untracked() != WHOLE {
+            // A material chosen to swap out was chosen for the entity that was on screen.
+            self.swap_from.set(None);
+        }
         self.entity_path.set(WHOLE.to_string());
         self.recount();
         self.measure();
@@ -2070,6 +2165,7 @@ impl Ctx {
             // A position means another block in another entity.
             self.selected.set(None);
             self.picked.set(None);
+            self.swap_from.set(None);
         }
         self.entity_path.set(path);
         self.recount();
@@ -2243,7 +2339,7 @@ impl Ctx {
             return None;
         }
         let anchor = if outward { hit.outside() } else { hit.pos }.to_array();
-        let size = if matches!(act, Act::Pick | Act::Select | Act::Connect | Act::Turret | Act::Core | Act::Stretch) { [1; 3] } else { size };
+        let size = if matches!(act, Act::Pick | Act::Select | Act::Connect | Act::Turret | Act::Core | Act::Stretch | Act::Bay) { [1; 3] } else { size };
         let (mut lo, mut hi) = ([0; 3], [0; 3]);
         for a in 0..3 {
             let extra = size[a].clamp(1, MAX_BRUSH) - 1;
@@ -2408,16 +2504,48 @@ impl Ctx {
         w.looks.reshape(old, form.shape, form.slab, form.orientation)
     }
 
-    /// Shows a blueprint file in the import dialog's preview: its main
-    /// entity, drawn with this page's block colours. Gives its block count.
-    /// With `frame` the view is set to see all of it.
-    pub fn show_import_preview(self, sment: &[u8], frame: bool) -> Result<u64, String> {
+    /// Shows a blueprint file in the import dialog's preview: every entity
+    /// of it where it is docked, drawn with this page's block colours. With
+    /// `outline` the docked entities are outlined: turrets in orange, what
+    /// is docked to a turret (its barrels) in blue. Gives the block count
+    /// and how many of each there are. With `frame` the view is set to see
+    /// all of it.
+    pub fn show_import_preview(self, sment: &[u8], frame: bool, outline: bool) -> Result<(u64, usize, usize), String> {
+        const TURRET: [u8; 4] = [255, 160, 60, 255];
+        const BARREL: [u8; 4] = [90, 200, 255, 255];
         let bp = Blueprint::from_sment(sment).map_err(|e| format!("The preview could not be read: {e}"))?;
-        let entity = &bp.root.entity;
-        let meshes: Vec<((i32, i32, i32), mesh::ChunkMesh)> = self.ws.with_value(|w| entity.segments().map(|(key, _)| (*key, mesh::build_segment(entity, *key, &w.looks))).collect());
-        let (low, high) = entity.bounds().map_or(([0.0; 3], [0.0; 3]), |b| (corner(b.min, -0.5), corner(b.max, 0.5)));
-        crate::preview::show(&meshes, low, high, frame);
-        Ok(entity.block_count())
+        let mut parts: Vec<crate::preview::Part> = Vec::new();
+        let mut marks = Overlay::default();
+        let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let (mut blocks, mut turrets, mut barrels) = (0, 0, 0);
+        for (path, placed) in bp.layout(|_, d| d.at_rest()) {
+            let Some(entity) = bp.entity(&path).map(|e| &e.entity) else { continue };
+            blocks += entity.block_count();
+            parts.push((self.ws.with_value(|w| entity.segments().map(|(key, _)| (*key, mesh::build_segment(entity, *key, &w.looks))).collect()), placed.matrix()));
+            let Some(b) = entity.bounds() else { continue };
+            let (lo, hi) = (corner(b.min, -0.5), corner(b.max, 0.5));
+            for i in 0..8 {
+                let at = placed.at([if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }]);
+                for a in 0..3 {
+                    low[a] = low[a].min(at[a]);
+                    high[a] = high[a].max(at[a]);
+                }
+            }
+            if path.is_empty() {
+                continue;
+            }
+            // Docked to the ship: a turret. Docked to one of those: its barrels.
+            let on_turret = path.contains('/');
+            if on_turret { barrels += 1 } else { turrets += 1 }
+            if outline {
+                marks.wire_box_placed(corner(b.min, -0.62), corner(b.max, 0.62), &placed, if on_turret { BARREL } else { TURRET });
+            }
+        }
+        if low[0] > high[0] {
+            (low, high) = ([0.0; 3], [0.0; 3]);
+        }
+        crate::preview::show(&parts, &marks, low, high, frame);
+        Ok((blocks, turrets, barrels))
     }
 
     /// One pass of smoothing over the whole entity on screen: the edges of
@@ -2881,6 +3009,7 @@ impl Ctx {
             }
         });
         let (turret, base) = (self.turret_box.get_untracked(), self.turret_base.get_untracked());
+        let bay = self.bay.get_untracked();
         let (grab, docker) = (self.turret_grab.get_untracked(), self.turret_docker.get_untracked());
         let excluded = self.turret_excluded.get_untracked();
         let info = self
@@ -2896,6 +3025,7 @@ impl Ctx {
                 }
                 if w.path != WHOLE {
                     Self::mark_structure(w, relocating, turret, (base, grab, docker), &excluded, &mut marks);
+                    Self::mark_bay(w, &bay, &mut marks);
                 }
                 if let Some(r) = &mut w.renderer {
                     r.set_marks(&marks);
@@ -4826,24 +4956,187 @@ impl Ctx {
     /// A click in the list of blocks used: with the Paint tool's Swap
     /// mode, the material to swap out; otherwise marks those blocks.
     pub fn used_block_clicked(self, ty: u16, name: String) {
-        if (self.tool.get_untracked(), self.paint_mode.get_untracked()) != (Tool::Paint, PaintMode::Swap) {
+        // In the whole-design view a click there is always for a swap, which
+        // goes through every entity.
+        let whole = self.entity_path.get_untracked() == WHOLE;
+        if !whole && (self.tool.get_untracked(), self.paint_mode.get_untracked()) != (Tool::Paint, PaintMode::Swap) {
             return self.toggle_highlight(ty, name);
         }
         if self.ws.with_value(|w| w.looks.material(ty)).is_none() {
             return self.say(format!("{name} does not come in other colours, so it cannot be swapped."));
         }
         self.swap_from.set(Some(ty));
+        if whole {
+            return self.say(format!("Swapping out {name} through the whole design: now choose the new block on the right."));
+        }
         if self.highlight.get_untracked() != Some(ty) {
             self.toggle_highlight(ty, name.clone());
         }
         self.say(format!("Swapping out {name}: now choose the new block in the block list on the right."));
     }
 
-    /// Swaps the material of block type `from` for that of `to` all over the entity on screen.
-    fn swap_material(self, from: u16, to: u16) {
-        if self.entity_path.get_untracked() == WHOLE {
-            return self.say("Choose an entity on the left first.");
+    /// The bay chosen so far, worked out against the entity on screen: None
+    /// until all three blocks are chosen.
+    fn bay_layout(w: &Workspace, c: &BayChoice) -> Option<Result<yard_core::bay::Layout, String>> {
+        let (Some(facing), [Some(start), Some(target), Some(launch)]) = (c.facing, c.points) else { return None };
+        let entity = &w.blueprint.as_ref()?.entity(&w.path)?.entity;
+        let plan = yard_core::bay::Bay { facing, start, target, launch, dock_bend: c.dock_bend, launch_bend: c.launch_bend, pickup: c.pickup, button: c.button };
+        let rules = Self::rules(w);
+        let by_rail = |ty: u16| links::BlockLinks::link_traits(&w.looks, ty).is_some_and(|t| t.is(links::flag::BY_RAIL));
+        Some(yard_core::bay::layout(&plan, &|p| entity.get(p), &|ty| rules.is_track(ty), &by_rail))
+    }
+
+    /// A click with the Bay tool: the block becomes the next of the bay's three.
+    fn bay_click(self, x: i32, y: i32) {
+        let Some(hit) = self.ws.with_value(|w| Self::pick(w, x, y)) else { return };
+        if hit.normal == [0; 3] {
+            return self.say("Click the block from outside it.");
         }
+        let mut c = self.bay.get_untracked();
+        if c.points.iter().all(Option::is_none) {
+            c.facing = Some(hit.normal);
+        } else if c.facing != Some(hit.normal) {
+            return self.say("Click the same side of the floor as the first block: the track faces one way, the side ships dock on. Start over to choose another side.");
+        }
+        let which = c.next.min(2);
+        c.points[which] = Some(hit.pos);
+        // On to the next not chosen yet; with all three chosen, a click moves the one in hand.
+        c.next = (0..3).find(|i| c.points[*i].is_none()).unwrap_or(which);
+        self.bay.set(c);
+        self.bay_changed();
+    }
+
+    /// Chooses which of the bay's three blocks the next click sets.
+    pub fn bay_take(self, which: usize) {
+        self.bay.update(|c| c.next = which.min(2));
+    }
+
+    /// Changes one of the bay's choices and shows what comes of it.
+    pub fn bay_set(self, change: impl FnOnce(&mut BayChoice)) {
+        self.bay.update(change);
+        self.bay_changed();
+    }
+
+    /// Lets go of the bay chosen so far.
+    pub fn bay_reset(self) {
+        let c = self.bay.get_untracked();
+        self.bay.set(BayChoice { pickup: c.pickup, button: c.button, ..BayChoice::default() });
+        self.bay_changed();
+    }
+
+    /// Works the bay out afresh, for the panel and the marks in the view.
+    fn bay_changed(self) {
+        let c = self.bay.get_untracked();
+        let note = self.ws.with_value(|w| match Self::bay_layout(w, &c) {
+            None => (false, String::new()),
+            Some(Err(why)) => (false, why),
+            Some(Ok(made)) => {
+                let entity = w.blueprint.as_ref().and_then(|bp| bp.entity(&w.path)).map(|e| &e.entity);
+                let replaced = made.blocks.iter().filter(|(p, _)| entity.is_some_and(|e| !e.get(*p).is_air())).count();
+                let shootout = made.blocks.iter().filter(|(_, b)| b.ty() == yard_core::bay::SHOOTOUT).count();
+                (
+                    true,
+                    format!(
+                        "Ready: {} blocks of track in, {} out (the last {shootout} shootout rail). {} blocks in all, {replaced} of them in place of blocks that are there now.",
+                        made.dock.len(),
+                        made.launch.len(),
+                        made.blocks.len()
+                    ),
+                )
+            }
+        });
+        if self.bay_note.get_untracked() != note {
+            self.bay_note.set(note);
+        }
+        self.refresh_links();
+        self.redraw();
+    }
+
+    /// Builds the bay chosen, as one step that Undo takes back.
+    pub fn build_bay(self) {
+        let c = self.bay.get_untracked();
+        let made = match self.ws.with_value(|w| Self::bay_layout(w, &c)) {
+            None => return self.say("Choose the three blocks first: where ships are picked up, where they rest and where they are shot out."),
+            Some(Err(why)) => return self.say(why),
+            Some(Ok(made)) => made,
+        };
+        let Some(change) = self.submit(made.ops()) else { return };
+        self.bay_reset();
+        let at = |p: Pos| format!("{}, {}, {}", p.x, p.y, p.z);
+        let mut text = format!("Built the bay: {} blocks. ", made.blocks.len());
+        text.push_str(&match made.button {
+            Some(button) => format!("With a ship at rest, the button at {} sends it off. ", at(button)),
+            None => format!("Link your own button or logic to the AND gate at {}: with a ship at rest, a signal there sends it off. ", at(made.trigger)),
+        });
+        if made.pickup.is_some() {
+            text.push_str("Ships dock by flying their rail docker up to the first block of the track. ");
+        }
+        if change.linked.len() < made.links.len() {
+            text.push_str(&format!("{} of its {} links could not be made by the game's rules; check them with the Link tool. ", made.links.len() - change.linked.len(), made.links.len()));
+        }
+        text.push_str("Undo takes it back.");
+        self.say(text);
+    }
+
+    /// Draws the bay chosen so far through the design: its three blocks, the
+    /// two tracks, and where the button and the logic would go.
+    fn mark_bay(w: &Workspace, c: &BayChoice, marks: &mut Overlay) {
+        const COLOURS: [[u8; 4]; 3] = [[90, 170, 255, 255], [90, 255, 140, 255], [255, 160, 60, 255]];
+        const BUTTON: [u8; 4] = [255, 225, 70, 255];
+        const LOGIC: [u8; 4] = [255, 255, 255, 255];
+        let with_alpha = |c: [u8; 4], a: u8| [c[0], c[1], c[2], a];
+        for (i, point) in c.points.iter().enumerate() {
+            if let Some(p) = point {
+                marks.wire_box(corner(*p, -0.6), corner(*p, 0.6), COLOURS[i]);
+                if i == c.next {
+                    marks.wire_box(corner(*p, -0.72), corner(*p, 0.72), LOGIC);
+                }
+            }
+        }
+        let (Some(facing), [Some(start), Some(target), Some(launch)]) = (c.facing, c.points) else { return };
+        let plan = yard_core::bay::Bay { facing, start, target, launch, dock_bend: c.dock_bend, launch_bend: c.launch_bend, pickup: c.pickup, button: c.button };
+        let Ok((dock, out)) = yard_core::bay::tracks(&plan) else { return };
+        // Each track as a line just above the floor, with its cells tinted.
+        let above = |p: Pos| [p.x as f32 + facing[0] as f32 * 0.62, p.y as f32 + facing[1] as f32 * 0.62, p.z as f32 + facing[2] as f32 * 0.62];
+        let whole_out: Vec<Pos> = std::iter::once(target).chain(out.iter().copied()).collect();
+        for (cells, colour) in [(&dock, COLOURS[0]), (&whole_out, COLOURS[2])] {
+            for pair in cells.windows(2) {
+                marks.line(above(pair[0]), above(pair[1]), colour);
+            }
+            for p in cells.iter().filter(|p| **p != target) {
+                marks.solid_box(corner(*p, -0.53), corner(*p, 0.53), with_alpha(colour, 80));
+            }
+        }
+        marks.solid_box(corner(target, -0.53), corner(target, 0.53), with_alpha(COLOURS[1], 90));
+        if let Some(Ok(made)) = Self::bay_layout(w, c) {
+            for (p, _) in made.blocks.iter().filter(|(p, _)| !made.dock.contains(p) && !made.launch.contains(p)) {
+                let colour = if Some(*p) == made.button { BUTTON } else { LOGIC };
+                marks.wire_box(corner(*p, -0.55), corner(*p, 0.55), colour);
+                if Some(*p) == made.button {
+                    marks.solid_box(corner(*p, -0.55), corner(*p, 0.55), with_alpha(BUTTON, 110));
+                }
+            }
+        }
+    }
+
+    /// Whether a block type can be swapped for another: it comes in materials.
+    pub fn can_swap(self, ty: u16) -> bool {
+        self.ws.with_value(|w| w.looks.material(ty).is_some())
+    }
+
+    /// In the whole-design view: swaps the material chosen under Blocks used
+    /// for that of `to`, through every entity of the design.
+    pub fn swap_to(self, to: u16) {
+        match self.swap_from.get_untracked() {
+            Some(from) => self.swap_material(from, to),
+            None => self.say("Click a block under Blocks used on the left first: the material to swap out."),
+        }
+    }
+
+    /// Swaps the material of block type `from` for that of `to` all over the
+    /// entity on screen, or in the whole-design view all over the design.
+    fn swap_material(self, from: u16, to: u16) {
+        let view_whole = self.entity_path.get_untracked() == WHOLE;
         let plan = self.ws.with_value(|w| {
             let (a, b) = (w.looks.material(from)?, w.looks.material(to)?);
             let (pairs, missing) = w.looks.swap_pairs(a, b);
@@ -4855,7 +5148,7 @@ impl Ctx {
         if same {
             return self.say(format!("That is {from_name} already. Choose another block on the right."));
         }
-        let whole = self.swap_whole.get_untracked();
+        let whole = view_whole || self.swap_whole.get_untracked();
         // The entities that hold the material: the one on screen, or with
         // the whole design, every one, the one on screen first.
         let targets: Vec<String> = self
@@ -4897,11 +5190,26 @@ impl Ctx {
                 None => {
                     // Refused: submit has said why. What went before stands.
                     self.swap_from.set(None);
+                    if view_whole && entities > 0 {
+                        self.show_whole(false);
+                    }
                     return;
                 }
             }
         }
         self.swap_from.set(None);
+        if view_whole {
+            // Every entity is on screen: drawn and counted afresh.
+            self.show_whole(false);
+            let mut text = format!(
+                "Swapped {count} blocks of {from_name} for {to_name} across {entities} entit{} of the design, each keeping its shape and turn. To undo, open each entity on the left and press Undo there.",
+                if entities == 1 { "y" } else { "ies" }
+            );
+            if !missing.is_empty() {
+                text.push_str(&format!(" {to_name} has no {} shape, so those were left as they are.", missing.join(", ")));
+            }
+            return self.say(text);
+        }
         if self.highlight.get_untracked().is_some() {
             self.highlight.set(None);
             self.refresh_links();
@@ -4965,6 +5273,7 @@ impl Ctx {
         let (linking, link_from) = (self.tool.get_untracked() == Tool::Link, self.selected.get_untracked());
         let (picked, linking_tool) = (self.picked.get_untracked(), self.tool.get_untracked());
         let placing = self.placing.get_untracked();
+        let yard_room = if self.yard_outline.get_untracked() { self.yard.with_untracked(|y| y.as_ref().and_then(|link| link.space)) } else { None };
         let text = self.ws.try_update_value(|w| {
             if w.path == WHOLE {
                 // Looking only: name the block under the pointer and the
@@ -4986,6 +5295,9 @@ impl Ctx {
                         let Some(part) = w.rig.parts.get(part) else { continue };
                         overlay.wire_box_placed(corner(cell, -0.54), corner(cell, 0.54), &part.placed, [255, 70, 60, 255]);
                     }
+                }
+                if let Some(room) = yard_room {
+                    draw_yard_room(&mut overlay, &room);
                 }
                 if let Some(r) = &mut w.renderer {
                     r.set_overlay(&overlay);
@@ -5053,6 +5365,7 @@ impl Ctx {
                     (Act::Pick | Act::Select, _) => [255, 255, 255],
                     (Act::Stretch, _) => [120, 255, 230],
                     (Act::Use, _) => [110, 200, 255],
+                    (Act::Bay, _) => [90, 255, 140],
                 };
                 let tint = |i: usize| [colour[0], colour[1], colour[2], if i == 0 { 255 } else { 130 }];
                 let (shape, axis) = (if shaped(tool) { brush_shape } else { BrushShape::Cube }, brush_axis(hit));
@@ -5154,6 +5467,10 @@ impl Ctx {
                     overlay.wire_box(corner(lo, -0.55), corner(hi, 0.55), [80, 200, 255, 255]);
                 }
             }
+            // The shipyard's room is around the main entity: its core sits in the anchor.
+            if let (Some(room), true) = (yard_room, w.path.is_empty()) {
+                draw_yard_room(&mut overlay, &room);
+            }
             if let Some(r) = &mut w.renderer {
                 r.set_overlay(&overlay);
             }
@@ -5176,7 +5493,7 @@ impl Ctx {
         }
         if self.entity_path.get_untracked() == WHOLE {
             match tool {
-                Act::Place | Act::Remove | Act::Paint | Act::Connect | Act::Smooth | Act::Unsmooth | Act::Turret | Act::Exclude | Act::Core | Act::Stretch => self.say("The whole design is for looking at and trying out. Choose an entity on the left to edit it."),
+                Act::Place | Act::Remove | Act::Paint | Act::Connect | Act::Smooth | Act::Unsmooth | Act::Turret | Act::Exclude | Act::Core | Act::Stretch | Act::Bay => self.say("The whole design is for looking at and trying out. Choose an entity on the left to edit it."),
                 // Nothing else to do with a click here: it uses the block.
                 _ => self.use_at(x, y),
             }
@@ -5184,6 +5501,9 @@ impl Ctx {
         }
         if tool == Act::Turret {
             return self.turret_click(x, y);
+        }
+        if tool == Act::Bay {
+            return self.bay_click(x, y);
         }
         if tool == Act::Exclude {
             return self.turret_exclude(x, y, group);
@@ -5384,7 +5704,7 @@ impl Ctx {
                             ops.push(Op::Set { cells, when: When::Occupied });
                         }
                     }
-                    Act::Place | Act::Pick | Act::Select | Act::Connect | Act::Use | Act::Smooth | Act::Unsmooth | Act::Turret | Act::Exclude | Act::Core | Act::Stretch => {}
+                    Act::Place | Act::Pick | Act::Select | Act::Connect | Act::Use | Act::Smooth | Act::Unsmooth | Act::Turret | Act::Exclude | Act::Core | Act::Stretch | Act::Bay => {}
                 }
             }
             Some(Ok(ops))

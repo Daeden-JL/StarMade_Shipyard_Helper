@@ -56,7 +56,9 @@ public final class YardConfig {
     public boolean syncOthersCanBuy = true;
     /**
      * Which shipyards in the game designs may be linked to: "owner" for shipyards on stations
-     * of the owner's faction, "all" for every shipyard, "off" for none.
+     * of the owner's faction, "all" for every shipyard, "off" for none. With "all" and the web
+     * shipyard's accounts on, the web shipyard shows each player only the shipyards of their
+     * own faction.
      */
     public String syncShipyards = "owner";
 

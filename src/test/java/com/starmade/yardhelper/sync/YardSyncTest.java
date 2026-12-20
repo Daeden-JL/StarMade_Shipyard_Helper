@@ -96,6 +96,13 @@ class YardSyncTest {
         }
 
         @Override
+        public void rename(String yard, String uid, String name) {
+            if (!designs.containsKey(uid)) throw new IllegalStateException("the shipyard does not hold " + uid);
+            orders.add("rename " + uid + " to " + name);
+            designs.get(uid)[0] = name;
+        }
+
+        @Override
         public void remove(String yard, String uid) {
             orders.add("remove " + uid);
             designs.remove(uid);
@@ -179,6 +186,35 @@ class YardSyncTest {
 
     private static Shipyard.YardPlan watch(String uid) {
         return new Shipyard.YardPlan(List.of(uid), List.of(), List.of());
+    }
+
+    @Test
+    void a_shipyard_design_is_renamed_where_it_is_and_one_that_is_gone_stops_nothing() throws Exception {
+        game.designs.put("ENTITY_SHIP_Arrow", new String[]{"Arrow", "blocks"});
+        Shipyard.YardPlan plan = new Shipyard.YardPlan(List.of(), List.of(), List.of(),
+                List.of(new Shipyard.YardRename(YARD, "ENTITY_SHIP_Gone", "Ghost"), new Shipyard.YardRename(YARD, "ENTITY_SHIP_Arrow", "Dart 2")));
+        assertTrue(sync.act(plan, Map.of()));
+        assertEquals(List.of("rename ENTITY_SHIP_Arrow to Dart 2"), game.orders);
+        assertEquals("Dart 2", sync.survey().get(0).view().designs().get(0).name());
+    }
+
+    @Test
+    void a_design_the_shipyard_holds_unloaded_is_replaced_where_it_lies() throws Exception {
+        game.designs.put("ENTITY_SHIP_Old", new String[]{"Old", "blocks"});
+        Shipyard.YardGive give = new Shipyard.YardGive("d1", YARD, "ENTITY_SHIP_Old", "Arrow", "Arrow", "g1", null);
+        assertTrue(sync.act(new Shipyard.YardPlan(List.of(), List.of(), List.of(give)), Map.of("Arrow", "g1")));
+        // Never loaded, so never unloaded: the new one is made and the old one removed.
+        assertEquals(List.of("create Arrow from Arrow", "remove ENTITY_SHIP_Old"), game.orders);
+        assertEquals(List.of("ENTITY_SHIP_Arrow"), new ArrayList<>(game.designs.keySet()));
+        assertEquals(List.of("d1 ENTITY_SHIP_Arrow g1"), web.given);
+
+        // With another design loaded in the shipyard it waits.
+        game.designs.put("ENTITY_SHIP_Other", new String[]{"Other", "blocks"});
+        Shipyard.YardGive next = new Shipyard.YardGive("d2", YARD, "ENTITY_SHIP_Other", "Bolt", "Bolt", "b1", null);
+        game.orders.clear();
+        sync.act(new Shipyard.YardPlan(List.of(), List.of(), List.of(next)), Map.of("Bolt", "b1"));
+        assertEquals(List.of(), game.orders);
+        assertTrue(web.trouble.get(0).contains("not free"), web.trouble.toString());
     }
 
     private String reportedPrint() throws Exception {

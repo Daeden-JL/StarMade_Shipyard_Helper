@@ -10,6 +10,8 @@ import org.schema.game.server.data.GameServerState;
 import org.schema.game.server.data.blueprintnw.BlueprintEntry;
 
 import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * The running game's blueprint catalog. The game reads its blueprint folder once at
@@ -46,6 +48,15 @@ final class LiveCatalog implements SyncAgent.Catalog {
             added.setPermission(true, CatalogPermission.P_BUY_OTHERS);
         }
         return "new, owner " + owner;
+    }
+
+    @Override
+    public Map<String, String> owners() {
+        Map<String, String> out = new HashMap<>();
+        for (CatalogPermission p : catalog().getCatalog()) {
+            if (p.getUid() != null && p.ownerUID != null && !p.ownerUID.isBlank()) out.put(p.getUid(), p.ownerUID);
+        }
+        return out;
     }
 
     private static CatalogManager catalog() {

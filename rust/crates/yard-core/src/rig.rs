@@ -80,9 +80,13 @@ pub struct Part {
     /// Where its rail has carried and turned it, while the simulation of
     /// the game's rails moves it; then `value` does not count.
     pub driven: Option<Placement>,
-    /// As saved, it already sits inside another part's blocks. Such a part
-    /// would never get free, so it moves unhindered and hinders nothing.
+    /// As saved, much of it already sits inside other parts' blocks. Such a
+    /// part would never get free, so it moves unhindered and hinders nothing.
     pub overlapping: bool,
+    /// How many of its blocks sit inside other parts' blocks as saved. Where
+    /// they are few, only those pass through things: the rest of the part
+    /// is stopped like any other.
+    pub embedded: usize,
     demo: Demo,
 }
 
@@ -125,6 +129,11 @@ pub struct Played {
     /// Every part has been through its motion once. Never true while looping.
     pub finished: bool,
 }
+
+/// A part with more blocks inside other parts than this share of its outer
+/// blocks (one in so many), and more than the least, moves unhindered.
+const EMBEDDED_SHARE: usize = 4;
+const EMBEDDED_LEAST: usize = 8;
 
 fn toward(from: f32, to: f32, most: f32) -> f32 {
     if (to - from).abs() <= most {
@@ -177,15 +186,29 @@ impl Rig {
                 value: 0.0,
                 driven: None,
                 overlapping: false,
+                embedded: 0,
                 demo: Demo::default(),
             });
             used.push(entity);
         }
         let mut rig = Rig { parts, unplaced: 0 };
         rig.place();
+        let all: Vec<&Entity> = entities.iter().map(|(_, _, e)| *e).collect();
         for i in 1..rig.parts.len() {
-            let all: Vec<&Entity> = entities.iter().map(|(_, _, e)| *e).collect();
-            rig.parts[i].overlapping = rig.own_hit(&all, i, shapes).is_some();
+            // Blocks that sit inside another part as saved are left out of
+            // what the part runs into things with, one at a time, until what
+            // is left sits free. A part with too many of them is given up on.
+            let most = rig.parts[i].body.as_ref().map_or(0, |b| (b.shell.len() / EMBEDDED_SHARE).max(EMBEDDED_LEAST));
+            while let Some(contact) = rig.own_hit(&all, i, shapes) {
+                let part = &mut rig.parts[i];
+                part.embedded += 1;
+                let Some(body) = part.body.as_mut() else { break };
+                body.shell.retain(|p| *p != contact.mover_cell);
+                if part.embedded > most || body.shell.is_empty() {
+                    part.overlapping = true;
+                    break;
+                }
+            }
         }
         rig
     }
@@ -481,10 +504,34 @@ mod tests {
     }
 
     #[test]
-    fn a_part_that_overlaps_as_saved_moves_unhindered() {
+    fn a_block_inside_another_part_as_saved_passes_through_and_the_rest_is_still_stopped() {
         let (mut ship, turret) = deck_and_turret();
         // A block right where the barrel is.
         ship.set(Pos::new(0, 2, 2), Block::new(HULL, 0, false));
+        let mut rig = rig_of(&ship, &turret, dock((0, 0, 0), TURRET_AXIS, (0, -1, 0)));
+        assert_eq!((rig.parts[1].embedded, rig.parts[1].overlapping), (1, false));
+        // Only that block of the barrel passes through: the rest of it is
+        // stopped by the block in its way before it has turned far.
+        let contact = rig.move_to(&[&ship, &turret], 1, 170.0, &SOLID).expect("the block is in the way");
+        assert_eq!(contact.still_cell, Pos::new(0, 2, 2));
+        assert!(rig.parts[1].value < 45.0, "stopped at {}", rig.parts[1].value);
+        // Away from everything it is as free as any part.
+        ship.set(Pos::new(0, 2, 2), Block::AIR);
+        ship.set(Pos::new(0, 2, 4), Block::new(HULL, 0, false));
+        let mut rig = rig_of(&ship, &turret, dock((0, 0, 0), TURRET_AXIS, (0, -1, 0)));
+        assert_eq!(rig.parts[1].embedded, 1);
+        assert!(rig.move_to(&[&ship, &turret], 1, -120.0, &SOLID).is_some(), "the barrel's other blocks meet it");
+    }
+
+    #[test]
+    fn a_part_mostly_inside_another_as_saved_moves_unhindered() {
+        let (mut ship, _) = deck_and_turret();
+        // A long thick barrel, buried in a slab of hull from end to end.
+        let mut turret = Entity::new();
+        turret.set(Pos::new(0, -1, 0), Block::new(663, 10, false));
+        turret.set(Pos::new(0, 0, 0), Block::new(1, 0, false));
+        fill(&mut turret, (-1, 0, 1), (1, 1, 5), HULL);
+        fill(&mut ship, (-1, 2, 1), (1, 3, 5), HULL);
         let mut rig = rig_of(&ship, &turret, dock((0, 0, 0), TURRET_AXIS, (0, -1, 0)));
         assert!(rig.parts[1].overlapping);
         assert_eq!(rig.move_to(&[&ship, &turret], 1, 170.0, &SOLID), None);

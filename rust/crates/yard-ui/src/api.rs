@@ -51,10 +51,13 @@ pub async fn design_file(id: &str) -> Result<(Vec<u8>, u64), String> {
     Ok((res.binary().await.map_err(|e| e.to_string())?, rev))
 }
 
-pub async fn upload(file_name: &str, bytes: &[u8]) -> Result<Summary, String> {
+/// Uploads a blueprint file: as a design of its own, or with `replace` in
+/// the place of that design's contents.
+pub async fn upload(file_name: &str, bytes: &[u8], replace: Option<&str>) -> Result<Summary, String> {
     let name = js_sys::encode_uri_component(file_name);
     let body = js_sys::Uint8Array::from(bytes);
-    let res = Request::post(&format!("/api/designs?name={name}"))
+    let target = replace.map(|id| format!("&replace={}", js_sys::encode_uri_component(id))).unwrap_or_default();
+    let res = Request::post(&format!("/api/designs?name={name}{target}"))
         .header("Content-Type", "application/octet-stream")
         .body(body)
         .map_err(|e| e.to_string())?
@@ -125,6 +128,12 @@ pub async fn link_yard(id: &str, request: &yard_core::api::YardLinkRequest) -> R
         .await
         .map_err(unreachable_server)?;
     check(res).await?.json().await.map_err(|e| e.to_string())
+}
+
+/// The design here is to replace the shipyard design it is linked to.
+pub async fn push_yard(id: &str) -> Result<(), String> {
+    check(Request::post(&format!("/api/designs/{id}/yard/push")).send().await.map_err(unreachable_server)?).await?;
+    Ok(())
 }
 
 pub async fn unlink_yard(id: &str) -> Result<(), String> {
@@ -245,9 +254,10 @@ pub async fn import_preview(file_name: &str, bytes: &[u8], choices: &ImportChoic
 
 /// Starts turning a 3D model file into a new design on the server; follow
 /// it with [`job_status`], which names the design once it is done.
-pub async fn start_import(file_name: &str, bytes: &[u8], choices: &ImportChoices) -> Result<yard_core::api::JobStarted, String> {
+pub async fn start_import(file_name: &str, bytes: &[u8], choices: &ImportChoices, replace: Option<&str>) -> Result<yard_core::api::JobStarted, String> {
     let name = js_sys::encode_uri_component(file_name);
-    let uri = format!("/api/designs/import-job?name={name}&{}", choices.query());
+    let target = replace.map(|id| format!("&replace={}", js_sys::encode_uri_component(id))).unwrap_or_default();
+    let uri = format!("/api/designs/import-job?name={name}&{}{target}", choices.query());
     let res = Request::post(&uri)
         .header("Content-Type", "application/octet-stream")
         .body(js_sys::Uint8Array::from(bytes))
@@ -457,4 +467,98 @@ pub async fn make_turret(id: &str, rev: u64, entity: &str, min: [i32; 3], max: [
 /// Puts the design back as it was before its last relocation or turret.
 pub async fn restore_structure(id: &str, rev: u64) -> Result<yard_core::api::Restructured, StepFailure> {
     post_structure(&format!("/api/designs/{id}/restore"), &yard_core::api::RestoreRequest { rev }).await
+}
+
+// ---- accounts ----
+
+/// Who the browser is signed in as, and whether the shipyard has accounts at all.
+pub async fn me() -> Result<yard_core::api::Me, String> {
+    let res = check(Request::get("/api/auth/me").send().await.map_err(unreachable_server)?).await?;
+    res.json().await.map_err(|e| e.to_string())
+}
+
+async fn post_json<T: serde::Serialize>(uri: &str, body: &T) -> Result<Response, String> {
+    check(Request::post(uri).json(body).map_err(|e| e.to_string())?.send().await.map_err(unreachable_server)?).await
+}
+
+pub async fn login(name: &str, password: &str) -> Result<yard_core::api::Me, String> {
+    post_json("/api/auth/login", &serde_json::json!({ "name": name, "password": password })).await?.json().await.map_err(|e| e.to_string())
+}
+
+pub async fn logout() -> Result<(), String> {
+    check(Request::post("/api/auth/logout").send().await.map_err(unreachable_server)?).await.map(|_| ())
+}
+
+/// Asks for a sign-in link by email.
+pub async fn email_link(email: &str) -> Result<(), String> {
+    post_json("/api/auth/email", &serde_json::json!({ "email": email })).await.map(|_| ())
+}
+
+/// Asks for a link that adds an address to the signed-in account.
+pub async fn add_email(email: &str) -> Result<(), String> {
+    post_json("/api/auth/add-email", &serde_json::json!({ "email": email })).await.map(|_| ())
+}
+
+pub async fn set_password(password: &str) -> Result<(), String> {
+    post_json("/api/auth/password", &serde_json::json!({ "password": password })).await.map(|_| ())
+}
+
+/// A code to type in the game, which links the player who types it to the signed-in account.
+pub async fn link_code() -> Result<yard_core::api::LinkCode, String> {
+    let res = check(Request::post("/api/auth/code").send().await.map_err(unreachable_server)?).await?;
+    res.json().await.map_err(|e| e.to_string())
+}
+
+pub async fn admin_view() -> Result<yard_core::api::AdminView, String> {
+    let res = check(Request::get("/api/admin").send().await.map_err(unreachable_server)?).await?;
+    res.json().await.map_err(|e| e.to_string())
+}
+
+pub async fn admin_settings(settings: &yard_core::api::AccessSettings) -> Result<yard_core::api::AccessSettings, String> {
+    let res = check(Request::put("/api/admin/settings").json(settings).map_err(|e| e.to_string())?.send().await.map_err(unreachable_server)?).await?;
+    res.json().await.map_err(|e| e.to_string())
+}
+
+pub async fn admin_remove_user(id: &str) -> Result<(), String> {
+    check(Request::delete(&format!("/api/admin/users/{id}")).send().await.map_err(unreachable_server)?).await.map(|_| ())
+}
+
+/// Makes a design a player's, or with no name nobody's.
+pub async fn admin_owner(design: &str, player: Option<&str>) -> Result<(), String> {
+    post_json(&format!("/api/admin/designs/{design}/owner"), &serde_json::json!({ "player": player })).await.map(|_| ())
+}
+
+pub async fn admin_mail(change: &yard_core::api::MailChange) -> Result<yard_core::api::MailView, String> {
+    let res = check(Request::put("/api/admin/mail").json(change).map_err(|e| e.to_string())?.send().await.map_err(unreachable_server)?).await?;
+    res.json().await.map_err(|e| e.to_string())
+}
+
+pub async fn admin_mail_off() -> Result<yard_core::api::MailView, String> {
+    let res = check(Request::delete("/api/admin/mail").send().await.map_err(unreachable_server)?).await?;
+    res.json().await.map_err(|e| e.to_string())
+}
+
+pub async fn admin_mail_test(to: &str) -> Result<(), String> {
+    post_json("/api/admin/mail/test", &serde_json::json!({ "email": to })).await.map(|_| ())
+}
+
+/// Brings a design held in a shipyard of the game here as a new design, linked to it.
+pub async fn yard_bring(yard: &str, uid: &str) -> Result<Summary, String> {
+    post_json("/api/sync/yards/bring", &yard_core::api::YardBring { yard: yard.to_string(), uid: uid.to_string() }).await?.json().await.map_err(|e| e.to_string())
+}
+
+/// A code for the sign-in page, to type in the game.
+pub async fn page_code() -> Result<yard_core::api::LinkCode, String> {
+    let res = check(Request::post("/api/auth/page-code").send().await.map_err(unreachable_server)?).await?;
+    res.json().await.map_err(|e| e.to_string())
+}
+
+/// Whether the sign-in page's code was typed in the game: signed in (Some), or not yet.
+/// An error when the code is no more.
+pub async fn claim(secret: &str) -> Result<Option<yard_core::api::Me>, String> {
+    let res = post_json("/api/auth/claim", &serde_json::json!({ "secret": secret })).await?;
+    if res.status() == 204 {
+        return Ok(None);
+    }
+    res.json().await.map(Some).map_err(|e| e.to_string())
 }

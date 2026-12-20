@@ -57,6 +57,8 @@ The mod's assistant lets players talk to a locally hosted model to design ships 
 | `/yard stop` | Cancel the running request. |
 | `/yard status`, `/yard reset`, `/yard help` | Session state, clear the conversation, usage. |
 | `/yard_debug ...` | Admin only. Self-checks that need a running game (see below). |
+| `/shipyard` | Gives a link that signs you in to the web shipyard. Needs `sync.url`. |
+| `/shipyard link <code>` | Links you to a web shipyard account made by email. |
 
 ## Build
 
@@ -110,11 +112,13 @@ With `sync.url` set, the mod keeps the game's blueprint catalog and the web ship
 | `sync.serverName` | `StarMade server` | How this server is named in the shipyard. |
 | `sync.owner` | `Shipyard` | Catalog owner of blueprints that come from the shipyard. |
 | `sync.othersCanBuy` | `true` | Whether players other than that owner may buy them. |
-| `sync.shipyards` | `owner` | Which shipyards designs may be linked to: `owner` for shipyards on stations of `sync.owner`'s faction, `all` for every shipyard, `off` for none. The game checks no permissions for shipyard orders the server gives, so `all` lets anyone with the web shipyard replace designs in any shipyard. |
+| `sync.shipyards` | `owner` | Which shipyards designs may be linked to: `owner` for shipyards on stations of `sync.owner`'s faction, `all` for every shipyard, `off` for none. The game checks no permissions for shipyard orders the server gives, so `all` lets anyone with the web shipyard replace designs in any shipyard; when the web shipyard's accounts are on, it shows each player only the shipyards of their own faction. |
 
 Limits: names must follow the game's own rule (letters, digits, `_`, `-`, spaces, no dots) and be at most 128 characters; other folders are ignored. A blueprint named `<x>Tmp` next to a blueprint named `<x>` is never exchanged, because that is what a save in progress looks like. Blueprints over 256 MB packed are left out.
 
 The mod also reports the shipyards on loaded stations, and for designs linked in the web shipyard to a shipyard design it copies the loaded design out as a blueprint when it changed (once left alone for 10 s and with every docked part in place; the game's own "fully loaded" flag is not waited for, since it can stay off for good on a large design read from disk, and a copy is taken from the design's files after the game has written what it holds in memory) and replaces it with a design made from the catalog when the web shipyard has a newer version: unload, make the new design with the game's own "catalog to design" order, then remove the old one. The rules are in `rust/README.md` under "Designs in game shipyards". Started with `-Dyard.debug=true`, the mod also asks the game to read the blocks of stations and designs that have none in memory, so a server with no player near a station can still be tested; do not use that on a live server.
+
+For the web shipyard's accounts the mod does three more things, all with `sync.url` set. Every 10 s it tells the shipyard which players are in the game and who is in which player faction, offline members included. Each blueprint is reported with the owner its catalog entry names, and each shipyard with the faction of its station. And players have the `/shipyard` command: on its own it asks the shipyard for a link that signs the player in, and `/shipyard link <code>` links the player to an account that was made by email. The shipyard's answer is told to that player alone.
 
 Checked: unit tests for the fingerprint, listing, packing and the exchange (`src/test/java/.../sync`); the agent with the real catalog code on the game's own classes (new entry, update that keeps owner and description, unreadable design taken back out); the same against a running shipyard server; and inside a running throwaway 0.304.7 server: its blueprints reached the shipyard, a design made in the shipyard was listed by the game's own `/list_blueprints_verbose` with the configured owner, spawned with `/spawn_entity`, was still there after a restart with nothing sent twice, and the server shut down cleanly. With 210 blueprints in the folder, listing a new or changed one held the server thread for 3 to 10 ms. Not checked: what a connected client's catalog shows, and an in-game save racing the agent (the save sequence was imitated with folder renames).
 

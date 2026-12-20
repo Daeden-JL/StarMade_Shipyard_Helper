@@ -135,6 +135,13 @@ class SyncAgentTest {
         public void rescan() {
             rescans++;
         }
+
+        final Map<String, String> owners = new HashMap<>();
+
+        @Override
+        public Map<String, String> owners() {
+            return owners;
+        }
     }
 
     /** The server thread, standing in: runs the work at once, or never gets to it. */
@@ -219,11 +226,61 @@ class SyncAgentTest {
     }
 
     @Test
+    void reportsTheOwnerTheCatalogNamesAndLeavesItOutWhereThereIsNone() throws IOException {
+        Blueprints.write(blueprints, "Scout Mk 2", "s", old());
+        Blueprints.write(blueprints, "Hauler", "h", old());
+        Blueprints.write(blueprints, "Unowned", "n", old());
+        catalog.owners.put("scout mk 2", "Dae");
+        catalog.owners.put("Hauler", "Shipyard");
+        catalog.owners.put("Unowned", " ");
+
+        agent.round();
+        Map<String, JsonNode> listed = new HashMap<>();
+        for (JsonNode b : yard.reports.get(0).path("blueprints")) listed.put(b.path("name").asText(), b);
+        assertEquals("Dae", listed.get("Scout Mk 2").path("owner").asText(), "the catalog does not mind letter case");
+        assertEquals("Shipyard", listed.get("Hauler").path("owner").asText());
+        assertFalse(listed.get("Unowned").has("owner"));
+        assertTrue(listed.get("Hauler").has("print"), "the rest of the entry is as before");
+
+        // A round in which the catalog cannot be read goes by the owners last read.
+        server.stuck = true;
+        agent.round();
+        server.stuck = false;
+        for (JsonNode b : yard.reports.get(1).path("blueprints")) {
+            if (b.path("name").asText().equals("Hauler")) assertEquals("Shipyard", b.path("owner").asText());
+        }
+    }
+
+    @Test
+    void reportsTheFactionOfAShipyardsStation() throws IOException {
+        Yards.View mine = new Yards.View("ENTITY_SPACESTATION_Home@7", "Home", 10001, new int[]{1, 2, 3}, Yards.State.IDLE, false, true,
+                List.of(), null, 0, false);
+        Yards.View nobodys = new Yards.View("ENTITY_SPACESTATION_Drift@9", "Drift", new int[]{4, 5, 6}, Yards.State.IDLE, false, true,
+                List.of(), null, 0, false);
+        client.report("Test game", List.of(), List.of(new Shipyard.Reported(mine, null), new Shipyard.Reported(nobodys, null)));
+        JsonNode yards = yard.reports.get(0).path("yards");
+        assertEquals(10001, yards.get(0).path("faction").asInt(-1));
+        assertTrue(yards.get(0).path("faction").isInt());
+        assertEquals(0, yards.get(1).path("faction").asInt(-1));
+        assertEquals("Home", yards.get(0).path("station").asText());
+    }
+
+    @Test
     void doesNothingUntilTheServerLoopIsUp() throws IOException {
         Blueprints.write(blueprints, "Scout", "s", old());
         server.up = false;
         assertFalse(agent.round());
         assertEquals(0, yard.reports.size());
+    }
+
+    @Test
+    void aDesignThatBelongsToAPlayerInTheShipyardIsEnteredInTheCatalogAsTheirs() throws IOException {
+        Path design = Blueprints.write(elsewhere, "Dart", "from the shipyard", old());
+        String print = yard.offer("d4rt", design, "Dart");
+        yard.plan = "{\"send\":[],\"fetch\":[{\"design\":\"d4rt\",\"name\":\"Dart\",\"print\":\"" + print + "\",\"owner\":\"Ana\"}]}";
+
+        assertTrue(agent.round());
+        assertEquals(List.of("Dart for Ana, open to others"), catalog.published);
     }
 
     @Test

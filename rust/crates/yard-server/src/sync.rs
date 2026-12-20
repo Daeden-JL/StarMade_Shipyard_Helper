@@ -363,6 +363,15 @@ impl Sync {
                 quiet: rushed.contains(&s.id) || now.saturating_sub(s.modified) >= self.quiet_secs,
             })
             .collect();
+        // A design that is a blueprint of the game belongs to the player the
+        // game's catalog names, unless it is somebody's here already.
+        if app.auth.enabled() {
+            for blueprint in report.blueprints.iter().filter(|b| !b.owner.is_empty()) {
+                if let Some(summary) = summaries.iter().find(|s| s.name == blueprint.name) {
+                    app.auth.own_if_free(&summary.id, &blueprint.owner);
+                }
+            }
+        }
         let mut changed = !state.met;
         state.met = true;
         let mut out = SyncPlan::default();
@@ -371,7 +380,10 @@ impl Sync {
         for decision in plan(&report.blueprints, &designs, &state) {
             match decision {
                 Decision::Send { name } => out.send.push(name),
-                Decision::Fetch { design, name, print } => out.fetch.push(SyncFetch { design, name, print }),
+                Decision::Fetch { design, name, print } => {
+                    let owner = app.auth.owner(&design).filter(|_| app.auth.enabled());
+                    out.fetch.push(SyncFetch { design, name, print, owner })
+                }
                 Decision::Link { design, name, game, print } => {
                     tracing::info!("design {design} and the game's \"{name}\" are the same; linked");
                     if let Some(summary) = summaries.iter().find(|s| s.id == design && s.print == print) {
@@ -632,6 +644,9 @@ fn keep_copy(app: &AppState, current: &Summary) -> anyhow::Result<()> {
     copy.rename(&name);
     let id = Store::new_id();
     app.store.save(Summary::of(&id, &copy, &app.catalog, unix_now()), &copy.to_sment()?)?;
+    if let Some(owner) = app.auth.owner(&current.id) {
+        app.auth.own(&id, &owner);
+    }
     tracing::info!("design {} was edited here and changed in the game; the edits are kept as {id} \"{name}\"", current.id);
     Ok(())
 }
@@ -641,7 +656,7 @@ mod tests {
     use super::*;
 
     fn game(list: &[(&str, &str)]) -> Vec<GameBlueprint> {
-        list.iter().map(|(name, print)| GameBlueprint { name: name.to_string(), print: print.to_string(), busy: false }).collect()
+        list.iter().map(|(name, print)| GameBlueprint { name: name.to_string(), print: print.to_string(), busy: false, owner: String::new() }).collect()
     }
 
     fn design(id: &str, name: &str, print: &str) -> DesignView {
@@ -818,7 +833,7 @@ mod tests {
 
     #[test]
     fn a_blueprint_the_game_is_saving_is_left_alone_and_not_taken_for_deleted() {
-        let busy = vec![GameBlueprint { name: "Scout".into(), print: String::new(), busy: true }];
+        let busy = vec![GameBlueprint { name: "Scout".into(), print: String::new(), busy: true, owner: String::new() }];
         // Linked and edited here, linked and untouched, or new here with the
         // same name: nothing is decided until the game has finished.
         let state = linked(&[("d1", "Scout", "g1", "p1")]);

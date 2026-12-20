@@ -40,6 +40,8 @@ pub struct Config {
     pub sync_token: Option<String>,
     /// Seconds a design has to be left alone before it is sent to the game.
     pub sync_quiet_secs: u64,
+    /// Accounts: off unless turned on.
+    pub auth: crate::auth::AuthConfig,
 }
 
 pub struct AppState {
@@ -52,7 +54,9 @@ pub struct AppState {
     pub(crate) sync: Sync,
     /// The versions of each design that were in step with the game.
     pub(crate) history: History,
-    sync_token: Option<String>,
+    pub(crate) sync_token: Option<String>,
+    /// Accounts, and what each may see and do.
+    pub(crate) auth: crate::auth::Auth,
     static_dir: PathBuf,
     /// The install's game build, as blueprint headers spell it.
     game_version: String,
@@ -113,6 +117,10 @@ impl AppState {
         tracing::info!("new designs are marked as game version {game_version}");
         let sync = Sync::open(&config.data_dir, config.sync_quiet_secs)?;
         let history = History::open(&config.data_dir);
+        let auth = crate::auth::Auth::open(&config.data_dir, config.auth.clone());
+        if auth.enabled() && config.sync_token.as_deref().is_none_or(str::is_empty) {
+            tracing::warn!("accounts are on but YARD_SYNC_TOKEN is not set: the game's agent will be turned away, so nobody can sign in from the game");
+        }
         history.sweep();
         sync.seed_history(&store, &history);
         Ok(Arc::new(Self {
@@ -123,6 +131,7 @@ impl AppState {
             sync,
             history,
             sync_token: config.sync_token.filter(|t| !t.is_empty()),
+            auth,
             static_dir: config.static_dir,
             game_version,
             texture_dir: palette::texture_dir(&config.starmade_dir),
@@ -149,14 +158,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/catalog", get(catalog))
         .route("/api/models", get(models))
         .route("/api/textures/{page}", get(texture_page))
-        .route("/api/designs", get(list_designs).post(upload_design))
-        .route("/api/designs/new", post(new_design))
+        .route("/api/designs", get(list_designs).post(crate::accounts::upload_design))
+        .route("/api/designs/new", post(crate::accounts::new_design))
         .route("/api/chat/models", get(chat_models))
         .route("/api/designs/{id}/chat", post(chat_ask).get(chat_log).delete(chat_reset))
         .route("/api/designs/{id}/chat/stop", post(chat_stop))
         .route("/api/import/formats", get(import_formats))
-        .route("/api/designs/import", post(import_model))
-        .route("/api/designs/import-job", post(import_job))
+        .route("/api/designs/import", post(crate::accounts::import_model))
+        .route("/api/designs/import-job", post(crate::accounts::import_job))
         .route("/api/designs/import-preview", post(import_preview))
         .route("/api/designs/{id}/piece-job", post(piece_job))
         .route("/api/designs/{id}/piece-blueprint", post(piece_blueprint))
@@ -171,7 +180,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/designs/{id}/relocate-core", post(relocate_core))
         .route("/api/designs/{id}/convert", post(convert_design))
         .route("/api/designs/{id}/smooth", post(smooth_design))
-        .route("/api/designs/{id}/scale-job", post(scale_job))
+        .route("/api/designs/{id}/scale-job", post(crate::accounts::scale_job))
         .route("/api/jobs/{job}", get(job_status))
         .route("/api/jobs/{job}/stop", post(stop_job))
         .route("/api/designs/{id}/move-rail", post(move_rail))
@@ -182,7 +191,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/designs/{id}/sync", post(switch_sync))
         .route("/api/designs/{id}/sync/now", post(sync_now))
         .route("/api/designs/{id}/yard", get(yard_link).post(link_yard).delete(unlink_yard))
+        .route("/api/designs/{id}/yard/push", post(push_yard))
         .route("/api/sync/yards", get(sync_yards))
+        .route("/api/sync/yards/bring", post(yard_bring))
         .route("/api/sync/yards/take", put(yard_take))
         .route("/api/sync/yards/given", post(yard_given))
         .route("/api/sync/yards/trouble", post(yard_trouble))
@@ -190,12 +201,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/designs/{id}/history", get(sync_history))
         .route("/api/designs/{id}/history/{seq}/file", get(version_file))
         .route("/api/designs/{id}/history/{seq}/restore", post(restore_version))
-        .route("/api/designs/{id}/history/{seq}/copy", post(copy_version))
+        .route("/api/designs/{id}/history/{seq}/copy", post(crate::accounts::copy_version))
         .route("/api/sync", get(sync_info))
         .route("/api/sync/report", post(sync_report))
         .route("/api/sync/blueprints", put(sync_receive))
         .route("/api/sync/designs/{id}/file", get(sync_file))
         .route("/api/sync/done", post(sync_done))
+        .merge(crate::accounts::routes())
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::accounts::gate))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .fallback_service(files)
         .layer(CompressionLayer::new())
@@ -203,7 +216,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 /// An error the client can show: a status and a sentence.
-struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -240,9 +253,23 @@ async fn models(State(state): State<Arc<AppState>>) -> Response {
 /// Every design. Editors ask again every few seconds to see what a game
 /// server brought in, so an unchanged list is answered with "not modified"
 /// instead of being sent again: with a game's whole catalog it is not small.
-async fn list_designs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Response, ApiError> {
+async fn list_designs(State(state): State<Arc<AppState>>, viewer: Option<axum::Extension<crate::auth::Viewer>>, headers: HeaderMap) -> Result<Response, ApiError> {
     use std::hash::{Hash, Hasher};
     let mut all = state.store.list();
+    if state.auth.enabled() {
+        // Only what this player may see, each with whose it is.
+        let viewer = viewer.as_ref().map(|v| &v.0);
+        all.retain_mut(|summary| {
+            let access = state.auth.access(viewer, &summary.id);
+            summary.owner = state.auth.owner(&summary.id);
+            summary.read_only = access == crate::auth::Access::See;
+            access != crate::auth::Access::None
+        });
+    }
+    // Each with the shipyard in the game it is linked to.
+    for summary in &mut all {
+        summary.yard = state.sync.yard_link(&state.store, &summary.id);
+    }
     state.sync.mark(&mut all);
     // A design with edits still on their way to disk is no longer what the
     // game has, whatever the stored copy says.
@@ -270,6 +297,10 @@ fn marked(state: &AppState, summary: Summary) -> Summary {
     let mut one = [summary];
     state.sync.mark(&mut one);
     let [mut summary] = one;
+    summary.yard = state.sync.yard_link(&state.store, &summary.id);
+    if state.auth.enabled() {
+        summary.owner = state.auth.owner(&summary.id);
+    }
     if summary.sync == Some(SyncStatus::Synced) && state.sessions.unsaved(&summary.id) {
         summary.sync = Some(SyncStatus::Waiting);
     }
@@ -299,6 +330,7 @@ async fn delete_design(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<
             tracing::error!("setting aside the sync history of design {id}: {e:#}");
         }
         state.sync.forget(&id);
+        state.auth.disown(&id);
         tracing::info!("deleted design {id} \"{}\"", summary.name);
         Ok(StatusCode::NO_CONTENT)
     })
@@ -340,7 +372,7 @@ async fn rename_design(
 }
 
 /// Runs blocking work (parsing, compressing, big edits) off the async threads.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(work).await.map_err(|e| {
         tracing::error!("worker task failed: {e}");
         ApiError(StatusCode::INTERNAL_SERVER_ERROR, "The server could not finish that request.".into())
@@ -449,7 +481,7 @@ async fn smooth_design(
 
 /// What size to make a scaled copy: `num / den` of the design's.
 #[derive(Deserialize)]
-struct ScaleParams {
+pub(crate) struct ScaleParams {
     num: u32,
     den: u32,
 }
@@ -458,7 +490,7 @@ struct ScaleParams {
 /// background; follow it at `/api/jobs/<job>`, which names the new design
 /// once it is done. Only the main entity is scaled: docked entities are
 /// left out, and so are links.
-async fn scale_job(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>, Query(params): Query<ScaleParams>) -> Result<Json<yard_core::api::JobStarted>, ApiError> {
+pub(crate) async fn scale_job(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>, Query(params): Query<ScaleParams>) -> Result<Json<yard_core::api::JobStarted>, ApiError> {
     blocking(move || {
         let (name, entity, entity_type, docked) =
             state.sessions.read(&state.store, &id, |bp| (bp.name.clone(), bp.root.entity.clone(), bp.root.header.entity_type, bp.root.children.len()))?;
@@ -762,7 +794,7 @@ fn sentence(text: &str) -> String {
 }
 
 /// Starts an empty ship: a core and nothing else.
-async fn new_design(State(state): State<Arc<AppState>>, Json(request): Json<NewDesign>) -> Result<Json<Summary>, ApiError> {
+pub(crate) async fn new_design(State(state): State<Arc<AppState>>, Json(request): Json<NewDesign>) -> Result<Json<Summary>, ApiError> {
     // The game's rule for blueprint names, so every design can go there.
     let name = game_name(&request.name);
     if name.is_empty() {
@@ -841,7 +873,7 @@ async fn import_formats() -> Json<Vec<(String, Vec<String>)>> {
 }
 
 #[derive(Deserialize)]
-struct ImportParams {
+pub(crate) struct ImportParams {
     /// The uploaded file's name; its ending says what kind of file it is.
     name: String,
     #[serde(default = "default_longest")]
@@ -877,6 +909,10 @@ struct ImportParams {
     /// Make the turrets the file names docked entities.
     #[serde(default = "yes")]
     turrets: bool,
+    /// The design whose contents the model takes the place of, instead of
+    /// becoming a design of its own.
+    #[serde(default)]
+    replace: Option<String>,
 }
 
 fn default_step() -> u8 {
@@ -896,7 +932,7 @@ fn yes() -> bool {
 }
 
 /// Turns an uploaded 3D model into a new ship.
-async fn import_model(State(state): State<Arc<AppState>>, Query(params): Query<ImportParams>, body: Bytes) -> Result<Json<yard_core::api::ImportResult>, ApiError> {
+pub(crate) async fn import_model(State(state): State<Arc<AppState>>, Query(params): Query<ImportParams>, body: Bytes) -> Result<Json<yard_core::api::ImportResult>, ApiError> {
     if body.is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "The upload was empty.".into()));
     }
@@ -906,7 +942,7 @@ async fn import_model(State(state): State<Arc<AppState>>, Query(params): Query<I
 /// Makes a design from a 3D model in the background, for a page that shows
 /// how far it has got; follow it at `/api/jobs/<job>`, which names the new
 /// design once it is done.
-async fn import_job(State(state): State<Arc<AppState>>, Query(params): Query<ImportParams>, body: Bytes) -> Result<Json<yard_core::api::JobStarted>, ApiError> {
+pub(crate) async fn import_job(State(state): State<Arc<AppState>>, Query(params): Query<ImportParams>, body: Bytes) -> Result<Json<yard_core::api::JobStarted>, ApiError> {
     if body.is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "The upload was empty.".into()));
     }
@@ -943,8 +979,9 @@ const PREVIEW_LONGEST: u32 = 192;
 /// What a 3D model would become with these settings, as a blueprint file
 /// that is not saved anywhere: for the import dialog to show. A ship longer
 /// than [`PREVIEW_LONGEST`] is shown at that length; the header
-/// `x-yard-preview-longest` says the length it was cut at. Turrets stay part
-/// of the hull, and a station is shown as the ship it is made from.
+/// `x-yard-preview-longest` says the length it was cut at. Turrets are docked
+/// as the import would dock them, and a station is shown as the ship it is
+/// made from.
 async fn import_preview(State(state): State<Arc<AppState>>, Query(params): Query<ImportParams>, body: Bytes) -> Result<Response, ApiError> {
     if body.is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "The upload was empty.".into()));
@@ -952,7 +989,6 @@ async fn import_preview(State(state): State<Arc<AppState>>, Query(params): Query
     blocking(move || {
         let mut choices = import_choices(&params);
         choices.longest = choices.longest.min(PREVIEW_LONGEST);
-        choices.turrets = false;
         let (bp, _) = crate::importer::ship_from_model(&state.catalog, &state.shaper, &state.hull_palette, &state.game_version, "Preview", &params.name, &body, &choices, &|_, _| true)
             .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
         let bytes = bp.to_sment().map_err(|e| {
@@ -1301,7 +1337,12 @@ fn import_now(state: &AppState, params: &ImportParams, body: &[u8], step: &dyn F
     let stopped = || ApiError(StatusCode::OK, crate::importer::STOPPED.into());
     let stem = params.name.rsplit(['/', '\\']).next().unwrap_or("").rsplit_once('.').map_or(params.name.as_str(), |(stem, _)| stem);
     let wanted = Some(game_name(stem)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Imported model".into());
-    let name = free_name(&wanted, |n| state.store.has_name(n));
+    let replace = params.replace.as_deref().filter(|id| !id.is_empty());
+    // In another design's place it takes that design's name.
+    let name = match replace {
+        Some(id) => state.store.summary(id).map(|s| s.name).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "The design to replace is gone. Nothing was changed.".into()))?,
+        None => free_name(&wanted, |n| state.store.has_name(n)),
+    };
     let choices = import_choices(params);
     let made = crate::importer::ship_from_model(&state.catalog, &state.shaper, &state.hull_palette, &state.game_version, &name, &params.name, body, &choices, step);
     let (mut bp, mut notes) = match made {
@@ -1321,6 +1362,11 @@ fn import_now(state: &AppState, params: &ImportParams, body: &[u8], step: &dyn F
     if !step(next, "Saving the design") {
         return Err(stopped());
     }
+    if let Some(id) = replace {
+        let summary = replace_contents(state, id, bp)?;
+        notes.push("It took the place of what the design held, which is kept in its history.".into());
+        return Ok(yard_core::api::ImportResult { summary: marked(state, summary), notes });
+    }
     let id = Store::new_id();
     let broken = |e: String| {
         tracing::error!("saving imported model: {e}");
@@ -1338,13 +1384,49 @@ fn unix_now() -> u64 {
 }
 
 #[derive(Deserialize)]
-struct UploadParams {
+pub(crate) struct UploadParams {
     /// Original file name, used to name designs whose archive does not say.
     name: Option<String>,
+    /// The design whose contents the upload takes the place of, instead of
+    /// becoming a design of its own.
+    replace: Option<String>,
+}
+
+/// Puts a blueprint in the place of a design's contents. The design keeps
+/// its name, which is what pairs it with its blueprint in the game, and its
+/// place in the list. What it held until now is not lost: if that is not one
+/// of its kept versions already, it becomes one.
+fn replace_contents(state: &AppState, id: &str, mut bp: Blueprint) -> Result<Summary, ApiError> {
+    if state.store.summary(id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "The design to replace is gone. Nothing was changed.".into()));
+    }
+    let summary = state
+        .sessions
+        .replacing(&state.store, &state.catalog, id, || {
+            // Any edits not yet on disk are there by now.
+            let current = state.store.summary(id).context("the design is gone")?;
+            if !state.history.list(id).iter().any(|v| v.print == current.print) {
+                state
+                    .history
+                    .record(&state.store, &current, yard_core::api::SyncDirection::Unsynced, unix_now(), None)?
+                    .context("what the design held could not be kept")?;
+            }
+            if bp.name != current.name {
+                bp.rename(&current.name);
+            }
+            let stored = bp.to_sment()?;
+            state.store.replace(Summary::of(id, &bp, &state.catalog, current.created), &stored)
+        })
+        .map_err(|e| {
+            tracing::error!("replacing the contents of design {id}: {e:#}");
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "The design could not be replaced. It is as it was.".into())
+        })?;
+    tracing::info!("design {id} \"{}\" had its contents replaced by an upload ({} blocks)", summary.name, summary.blocks);
+    Ok(summary)
 }
 
 /// Accepts a blueprint as the raw request body.
-async fn upload_design(
+pub(crate) async fn upload_design(
     State(state): State<Arc<AppState>>,
     Query(params): Query<UploadParams>,
     body: Bytes,
@@ -1355,6 +1437,7 @@ async fn upload_design(
     let id = Store::new_id();
     let created = unix_now();
     let file_name = params.name.unwrap_or_default();
+    let replace = params.replace.filter(|id| !id.is_empty());
 
     // Parsing a large ship takes a while; keep it off the async threads.
     let worker_state = state.clone();
@@ -1363,6 +1446,9 @@ async fn upload_design(
         let mut bp = Blueprint::from_sment_with(&body, &worker_state.catalog).map_err(|e| {
             ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("Could not read \"{file_name}\" as a StarMade blueprint: {e}."))
         })?;
+        if let Some(target) = replace {
+            return replace_contents(&worker_state, &target, bp).map(|summary| marked(&worker_state, summary));
+        }
         // An archive with the files at its top level does not say what the
         // blueprint is called; the file's own name does.
         let mut wanted = bp.name.clone();
@@ -1521,7 +1607,7 @@ async fn restore_version(State(state): State<Arc<AppState>>, UrlPath((id, seq)):
 /// Stores a kept version as a design of its own. It starts out of the
 /// exchange with the game, so that looking at an old version does not put a
 /// new blueprint into the game's catalog.
-async fn copy_version(State(state): State<Arc<AppState>>, UrlPath((id, seq)): UrlPath<(String, u64)>) -> Result<Json<Summary>, ApiError> {
+pub(crate) async fn copy_version(State(state): State<Arc<AppState>>, UrlPath((id, seq)): UrlPath<(String, u64)>) -> Result<Json<Summary>, ApiError> {
     blocking(move || {
         let (_, version, bytes) = kept_version(&state, &id, seq)?;
         let mut bp = Blueprint::from_sment(&bytes).map_err(|e| unreadable_version(&id, seq, e))?;
@@ -1569,7 +1655,7 @@ impl From<SyncError> for ApiError {
 }
 
 /// Requests from a game server's agent carry the shared secret, if one is set.
-fn agent_allowed(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn agent_allowed(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(wanted) = &state.sync_token else { return Ok(()) };
     let given = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
     // Compared in full whatever the input, so timing says nothing about the secret.
@@ -1625,8 +1711,59 @@ async fn sync_done(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(
 }
 
 /// The shipyards the game server last reported, to link designs to.
-async fn sync_yards(State(state): State<Arc<AppState>>) -> Json<Vec<GameYard>> {
-    Json(state.sync.yards())
+async fn sync_yards(State(state): State<Arc<AppState>>, viewer: Option<axum::Extension<crate::auth::Viewer>>) -> Json<Vec<GameYard>> {
+    let mut yards = state.sync.yards();
+    if let Some(axum::Extension(viewer)) = &viewer {
+        yards.retain(|yard| yard_open_to(&state, viewer, yard));
+    }
+    Json(yards)
+}
+
+/// Brings a design held in a shipyard here as a new design of the asker's,
+/// linked to the shipyard's from then on.
+async fn yard_bring(
+    State(state): State<Arc<AppState>>,
+    viewer: Option<axum::Extension<crate::auth::Viewer>>,
+    Json(bring): Json<yard_core::api::YardBring>,
+) -> Result<Json<Summary>, ApiError> {
+    let yards = state.sync.yards();
+    let yard = yards
+        .iter()
+        .find(|y| y.id == bring.yard && viewer.as_ref().is_none_or(|v| yard_open_to(&state, &v.0, y)))
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "The game does not report that shipyard right now. Its station has to be loaded in the game.".into()))?;
+    let held = yard.designs.iter().find(|d| d.uid == bring.uid).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "The shipyard no longer holds that design.".into()))?;
+    if held.design.is_some() {
+        return Err(ApiError(StatusCode::CONFLICT, "A design here is linked to that shipyard design already.".into()));
+    }
+    let wanted = Some(game_name(&held.name)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Shipyard design".into());
+    let name = free_name(&wanted, |n| state.store.has_name(n));
+    // A bare core to begin with; the shipyard's design takes its place as
+    // soon as the game hands over a copy.
+    let Json(made) = new_design(State(state.clone()), Json(yard_core::api::NewDesign { name, station: false })).await?;
+    if let Some(axum::Extension(viewer)) = &viewer {
+        state.auth.own_if_free(&made.id, &viewer.player);
+    }
+    let request = YardLinkRequest { yard: bring.yard.clone(), uid: Some(bring.uid.clone()), keep: yard_core::api::YardKeep::Shipyard };
+    blocking(move || {
+        if let Err(why) = state.sync.link_yard(&state.store, &made.id, &request) {
+            // Nothing to show for it: the design made for the link goes again.
+            let _ = state.store.trash(&made.id, unix_now());
+            state.auth.disown(&made.id);
+            return Err(match why {
+                LinkError::NoSuchDesign => ApiError(StatusCode::NOT_FOUND, "No such design.".into()),
+                LinkError::Refused(why) => ApiError(StatusCode::CONFLICT, why),
+            });
+        }
+        state.sync.link_is_fresh(&made.id, &made.print);
+        Ok(Json(marked(&state, made)))
+    })
+    .await
+}
+
+/// With accounts on, a player sees the shipyards of their own faction's
+/// stations; administrators see every shipyard.
+fn yard_open_to(state: &AppState, viewer: &crate::auth::Viewer, yard: &GameYard) -> bool {
+    viewer.admin || (yard.faction != 0 && state.auth.faction_of(&viewer.player).is_some_and(|f| f.id == yard.faction))
 }
 
 /// Where a design stands with the shipyard design it is linked to; null if none.
@@ -1641,10 +1778,16 @@ async fn yard_link(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<Stri
 /// Links a design to a design in a shipyard in the game, or to a new one.
 async fn link_yard(
     State(state): State<Arc<AppState>>,
+    viewer: Option<axum::Extension<crate::auth::Viewer>>,
     UrlPath(id): UrlPath<String>,
     Json(request): Json<YardLinkRequest>,
 ) -> Result<Json<Option<YardLinkInfo>>, ApiError> {
     blocking(move || {
+        if let Some(axum::Extension(viewer)) = &viewer {
+            if !state.sync.yards().iter().any(|yard| yard.id == request.yard && yard_open_to(&state, viewer, yard)) {
+                return Err(ApiError(StatusCode::FORBIDDEN, "That shipyard is not your faction's.".into()));
+            }
+        }
         let station = state.sessions.read(&state.store, &id, |bp| bp.root.header.entity_type != yard_core::convert::SHIP).unwrap_or(false);
         if station {
             return Err(ApiError(StatusCode::CONFLICT, "A shipyard in the game builds ships only, and this design is a station.".into()));
@@ -1657,6 +1800,15 @@ async fn link_yard(
         Ok(Json(state.sync.yard_link(&state.store, &id)))
     })
     .await
+}
+
+/// The design here is to replace the shipyard design it is linked to.
+async fn push_yard(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) -> StatusCode {
+    if state.sync.push_yard(&id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 async fn unlink_yard(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) -> StatusCode {
@@ -1737,7 +1889,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
         let cleanup = Cleanup(data_dir.clone());
         // Tests do not wait for a design to settle before it may go to the game.
-        let config = Config { starmade_dir, data_dir, static_dir: PathBuf::from("missing"), sync_token: token(name), sync_quiet_secs: 0 };
+        let config = Config { starmade_dir, data_dir, static_dir: PathBuf::from("missing"), sync_token: token(name), sync_quiet_secs: 0, auth: Default::default() };
         let state = AppState::load(config).await.unwrap();
         Some((router(state.clone()), state, cleanup))
     }
@@ -2422,6 +2574,144 @@ mod tests {
     }
 
 
+    /// A shipyard with accounts on, its secret "s3cret", and "Boss" its administrator.
+    async fn guarded_app(name: &str) -> Option<(Router, Arc<AppState>, Cleanup)> {
+        let starmade_dir = starmade_dir()?;
+        let data_dir = std::env::temp_dir().join(format!("yard-guarded-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let auth = crate::auth::AuthConfig { enabled: true, admins: vec!["Boss".into()], public_url: Some("http://yard.test".into()), mail: None };
+        let config = Config { starmade_dir, data_dir: data_dir.clone(), static_dir: PathBuf::from("missing"), sync_token: Some("s3cret".into()), sync_quiet_secs: 0, auth };
+        let state = AppState::load(config).await.unwrap();
+        Some((router(state.clone()), state, Cleanup(data_dir)))
+    }
+
+    /// One request as a signed-in browser (or as nobody, with an empty session).
+    async fn as_user(app: &Router, session: &str, method: &str, uri: &str, body: Option<&str>) -> (StatusCode, Vec<u8>) {
+        let mut request = Request::builder().method(method).uri(uri).header("cookie", format!("{}={session}", crate::auth::COOKIE));
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        let response = app.clone().oneshot(request.body(Body::from(body.unwrap_or("").to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        (status, response.into_body().collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    /// What the game's agent would do for a player who typed the command:
+    /// fetch a link. Then the player opens it. The session cookie's value.
+    async fn enter_from_game(app: &Router, player: &str) -> String {
+        let ask = Request::builder().method("POST").uri("/api/sync/login-link").header(TOKEN_HEADER, "s3cret").header("content-type", "application/json");
+        let response = app.clone().oneshot(ask.body(Body::from(format!("{{\"player\":\"{player}\"}}"))).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let told: yard_core::api::ToPlayer = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let path = told.url.strip_prefix("http://yard.test").unwrap().to_string();
+        let response = app.clone().oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let cookie = response.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+        assert!(cookie.contains("HttpOnly"));
+        cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string()
+    }
+
+    #[tokio::test]
+    async fn with_accounts_on_players_get_in_from_the_game_and_see_their_own_and_their_factions_designs() {
+        let Some((app, state, _cleanup)) = guarded_app("gate").await else { return };
+        // Nobody: nothing but the question of who one is.
+        let (status, _) = as_user(&app, "", "GET", "/api/designs", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = as_user(&app, "", "GET", "/api/auth/me", None).await;
+        let me: crate::auth::Me = serde_json::from_slice(&body).unwrap();
+        assert_eq!((status, me.auth, me.signed_in), (StatusCode::OK, true, false));
+        // A link is only made for the game's agent.
+        let (status, _) = as_user(&app, "", "POST", "/api/sync/login-link", Some("{\"player\":\"Ana\"}")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let ana = enter_from_game(&app, "Ana").await;
+        let ben = enter_from_game(&app, "Ben").await;
+        let cy = enter_from_game(&app, "Cy").await;
+        let boss = enter_from_game(&app, "Boss").await;
+        // Ana and Ben are in a faction together, says the game.
+        let presence = "{\"online\":[\"Ana\"],\"factions\":[{\"id\":7,\"name\":\"Reds\",\"members\":[\"Ana\",\"Ben\"]}]}";
+        let told = Request::builder().method("POST").uri("/api/sync/players").header(TOKEN_HEADER, "s3cret").header("content-type", "application/json");
+        assert_eq!(app.clone().oneshot(told.body(Body::from(presence)).unwrap()).await.unwrap().status(), StatusCode::NO_CONTENT);
+
+        let (status, body) = as_user(&app, &ana, "POST", "/api/designs/new", Some("{\"name\":\"Anas ship\",\"station\":false}")).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let made: Summary = serde_json::from_slice(&body).unwrap();
+        assert_eq!(made.owner.as_deref(), Some("Ana"));
+        let list = |session: String| {
+            let app = app.clone();
+            async move {
+                let (status, body) = as_user(&app, &session, "GET", "/api/designs", None).await;
+                assert_eq!(status, StatusCode::OK);
+                serde_json::from_slice::<Vec<Summary>>(&body).unwrap().into_iter().map(|s| (s.name, s.read_only)).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(list(ana.clone()).await, vec![("Anas ship".to_string(), false)]);
+        assert_eq!(list(ben.clone()).await, vec![("Anas ship".to_string(), false)], "a faction mate sees and may change it");
+        assert_eq!(list(cy.clone()).await, vec![], "a stranger does not see it");
+        assert_eq!(list(boss.clone()).await.len(), 1, "an administrator sees everything");
+        let file = format!("/api/designs/{}/file", made.id);
+        assert_eq!(as_user(&app, &ben, "GET", &file, None).await.0, StatusCode::OK);
+        assert_eq!(as_user(&app, &cy, "GET", &file, None).await.0, StatusCode::FORBIDDEN);
+        // Only the owner (or an administrator) deletes or renames.
+        assert_eq!(as_user(&app, &ben, "DELETE", &format!("/api/designs/{}", made.id), None).await.0, StatusCode::FORBIDDEN);
+        // What administrators set holds at once: faction mates may only look.
+        assert_eq!(as_user(&app, &ben, "PUT", "/api/admin/settings", Some("{}")).await.0, StatusCode::FORBIDDEN);
+        let (status, _) = as_user(&app, &boss, "PUT", "/api/admin/settings", Some("{\"faction_edit\":false,\"create\":false}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list(ben.clone()).await, vec![("Anas ship".to_string(), true)]);
+        let steps = format!("/api/designs/{}/steps", made.id);
+        assert_eq!(as_user(&app, &ben, "POST", &steps, Some("{\"rev\":0,\"entity\":\"\",\"ops\":[]}")).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(as_user(&app, &ana, "POST", "/api/designs/new", Some("{\"name\":\"Another\",\"station\":false}")).await.0, StatusCode::FORBIDDEN);
+        // A password, then signing in with it: Ana is in the game, Ben is not.
+        assert_eq!(as_user(&app, &ana, "POST", "/api/auth/password", Some("{\"password\":\"correct horse\"}")).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(as_user(&app, &ben, "POST", "/api/auth/password", Some("{\"password\":\"battery staple\"}")).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(as_user(&app, "", "POST", "/api/auth/login", Some("{\"name\":\"Ana\",\"password\":\"correct horse\"}")).await.0, StatusCode::OK);
+        let (status, body) = as_user(&app, "", "POST", "/api/auth/login", Some("{\"name\":\"Ben\",\"password\":\"battery staple\"}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains("not in the game"));
+        // Signed out, the session is nobody.
+        assert_eq!(as_user(&app, &cy, "POST", "/api/auth/logout", None).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(as_user(&app, &cy, "GET", "/api/designs", None).await.0, StatusCode::UNAUTHORIZED);
+        // The owner deletes; the design is nobody's entry any more.
+        assert_eq!(as_user(&app, &ana, "DELETE", &format!("/api/designs/{}", made.id), None).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(state.auth.owner(&made.id), None);
+    }
+
+    #[tokio::test]
+    async fn an_upload_can_take_the_place_of_a_design_which_keeps_its_name_and_what_it_held() {
+        let Some((app, state, _cleanup)) = test_app("replace").await else { return };
+        let small = "v 0 0 0\nv 4 0 0\nv 0 4 0\nv 0 0 4\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        let big = "v 0 0 0\nv 12 0 0\nv 0 12 0\nv 0 0 12\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        let import = |uri: String, obj: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(Request::builder().method("POST").uri(uri).body(Body::from(obj.as_bytes().to_vec())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<yard_core::api::ImportResult>(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+            }
+        };
+        let first = import("/api/designs/import?name=Wedge.obj&longest=4&solid=true&up=y".into(), small).await;
+        // A model in its place: the same design, the same name, other blocks.
+        let second = import(format!("/api/designs/import?name=Other.obj&longest=12&solid=true&up=y&replace={}", first.summary.id), big).await;
+        assert_eq!((second.summary.id.as_str(), second.summary.name.as_str()), (first.summary.id.as_str(), first.summary.name.as_str()));
+        assert!(second.summary.blocks > first.summary.blocks);
+        assert_eq!(state.store.list().len(), 1, "no second design was made");
+        assert!(second.notes.iter().any(|n| n.contains("kept in its history")), "{:?}", second.notes);
+        assert_eq!(state.history.list(&first.summary.id).len(), 1, "what it held is a kept version");
+        // A blueprint file in its place: the first one's own file, downloaded before.
+        let (_, _, file) = send(&app, "GET", &format!("/api/designs/{}/file", first.summary.id), None).await;
+        let again = import("/api/designs/import?name=Third.obj&longest=4&solid=true&up=y".into(), small).await;
+        let response = app.clone().oneshot(Request::builder().method("POST").uri(format!("/api/designs?name=x.sment&replace={}", again.summary.id)).body(Body::from(file)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let replaced: Summary = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!((replaced.id.as_str(), replaced.name.as_str(), replaced.blocks), (again.summary.id.as_str(), again.summary.name.as_str(), second.summary.blocks));
+        assert_eq!(state.store.list().len(), 2);
+        // A design that is not there: nothing is made.
+        let response = app.clone().oneshot(Request::builder().method("POST").uri("/api/designs/import?name=Wedge.obj&longest=4&replace=nope").body(Body::from(small)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(state.store.list().len(), 2);
+    }
+
     #[tokio::test]
     async fn a_diagonal_wall_is_imported_as_heptas_and_tetras() {
         let Some((app, state, _cleanup)) = test_app("diag").await else { return };
@@ -2663,6 +2953,7 @@ mod tests {
             data_dir: cleanup.0.clone(),
             static_dir: PathBuf::from("missing"),
             sync_token: None,
+                auth: Default::default(),
             sync_quiet_secs: 3600,
         };
         let state = AppState::load(config).await.unwrap();
@@ -2717,6 +3008,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_design_held_in_a_shipyard_is_brought_here_as_a_new_design_tagged_with_its_shipyard() {
+        use yard_core::api::{GameYard, YardDesign, YardState};
+        let Some((app, state, _cleanup)) = test_app("bring").await else { return };
+        report(&app, &[]).await;
+        let (built, built_print) = game_ship("ENTITY_SHIP_Dart_1", 5);
+        let yard = GameYard {
+            id: "ENTITY_SPACESTATION_Home@123".into(),
+            station: "Home".into(),
+            at: [0, 2, 5],
+            state: YardState::Loaded,
+            loaded: Some("ENTITY_SHIP_Dart_1".into()),
+            loaded_print: Some(built_print),
+            designs: vec![YardDesign { uid: "ENTITY_SHIP_Dart_1".into(), name: "Dart".into(), design: None }],
+            ..GameYard::default()
+        };
+        report_yard(&app, &[], &yard).await;
+        let bring = serde_json::json!({ "yard": yard.id, "uid": "ENTITY_SHIP_Dart_1" }).to_string();
+        let (status, _, body) = send(&app, "POST", "/api/sync/yards/bring", Some(bring.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let dart: Summary = serde_json::from_slice(&body).unwrap();
+        assert_eq!(dart.name, "Dart");
+        // The list says which shipyard it is in, and the shipyard's design names it.
+        let (_, _, bytes) = send(&app, "GET", "/api/designs", None).await;
+        let listed: Vec<Summary> = serde_json::from_slice(&bytes).unwrap();
+        let tag = listed.iter().find(|s| s.id == dart.id).unwrap().yard.clone().unwrap();
+        assert_eq!((tag.station.as_str(), tag.at, tag.name.as_deref()), ("Home", [0, 2, 5], Some("Dart")));
+        let (_, _, bytes) = send(&app, "GET", "/api/sync/yards", None).await;
+        assert_eq!(serde_json::from_slice::<Vec<GameYard>>(&bytes).unwrap()[0].designs[0].design.as_deref(), Some(dart.id.as_str()));
+        // Not twice.
+        assert_eq!(send(&app, "POST", "/api/sync/yards/bring", Some(bring)).await.0, StatusCode::CONFLICT);
+        assert_eq!(state.store.list().len(), 1);
+        // The game hands its copy over: that is the design now, and the bare
+        // core it started as is not kept as a copy of anything.
+        let plan = report_yard(&app, &[], &yard).await;
+        assert_eq!(plan.yards.take.len(), 1);
+        assert_eq!(take_from_yard(&app, &dart.id, "ENTITY_SHIP_Dart_1", built).await, StatusCode::NO_CONTENT);
+        assert_eq!(state.store.summary(&dart.id).unwrap().blocks, 6);
+        assert_eq!(state.store.list().len(), 1);
+        // Renamed here: the shipyard's design is to be called the same, and
+        // the link goes by the name the game reports from then on.
+        let (status, _, _) = send(&app, "POST", &format!("/api/designs/{}/rename", dart.id), Some(r#"{"name":"Dart Mk2"}"#.into())).await;
+        assert_eq!(status, StatusCode::OK);
+        let plan = report_yard(&app, &[], &yard).await;
+        assert_eq!(plan.yards.rename, vec![yard_core::api::YardRename { yard: yard.id.clone(), uid: "ENTITY_SHIP_Dart_1".into(), name: "Dart Mk2".into() }]);
+        let mut renamed = yard.clone();
+        renamed.designs[0].name = "Dart Mk2".into();
+        let plan = report_yard(&app, &[], &renamed).await;
+        assert!(plan.yards.rename.is_empty());
+        assert_eq!(yard_status(&app, &dart.id).await.name.as_deref(), Some("Dart Mk2"));
+
+        // Unloaded in the shipyard and edited here: once the game's catalog
+        // has the edit, it replaces the shipyard's design where it lies, with
+        // no need to load it first.
+        let mut idle = renamed.clone();
+        (idle.state, idle.loaded, idle.loaded_print, idle.room) = (YardState::Idle, None, None, true);
+        report_yard(&app, &[], &idle).await;
+        let (_, rev) = download(&app, &dart.id).await;
+        step(&app, &dart.id, rev, vec![hull_row(9, 9)]).await;
+        state.sessions.flush(&state.store, &state.catalog, true);
+        let plan = report_yard(&app, &[], &idle).await;
+        assert!(plan.yards.give.is_empty(), "not before the catalog has it");
+        let (_, game_print) = import_into_game(&app, &dart.id, "Dart Mk2").await;
+        let plan = report_yard(&app, &[("Dart Mk2", game_print.as_str())], &idle).await;
+        assert_eq!(plan.yards.give.len(), 1, "{}", yard_status(&app, &dart.id).await.status);
+        assert_eq!(plan.yards.give[0].replace.as_deref(), Some("ENTITY_SHIP_Dart_1"));
+    }
+
+    #[tokio::test]
+    async fn a_design_the_shipyard_cannot_load_is_replaced_on_request() {
+        use yard_core::api::{GameYard, YardDesign};
+        let Some((app, _state, _cleanup)) = test_app("push").await else { return };
+        let (_, _, body) = send(&app, "POST", "/api/designs/new", Some(r#"{"name":"Arrow"}"#.into())).await;
+        let arrow: Summary = serde_json::from_slice(&body).unwrap();
+        report(&app, &[]).await;
+        let (_, game_print) = import_into_game(&app, &arrow.id, "Arrow").await;
+        let game = [("Arrow", game_print.as_str())];
+        // The shipyard holds a design it never loads; the link asks for its version.
+        let yard = GameYard {
+            id: "ENTITY_SPACESTATION_Home@123".into(),
+            station: "Home".into(),
+            at: [0, 2, 5],
+            room: true,
+            designs: vec![YardDesign { uid: "ENTITY_SHIP_Old_1".into(), name: "Old".into(), design: None }],
+            ..GameYard::default()
+        };
+        report_yard(&app, &game, &yard).await;
+        let link = serde_json::json!({ "yard": yard.id, "uid": "ENTITY_SHIP_Old_1", "keep": "shipyard" }).to_string();
+        assert_eq!(send(&app, "POST", &format!("/api/designs/{}/yard", arrow.id), Some(link)).await.0, StatusCode::OK);
+        let plan = report_yard(&app, &game, &yard).await;
+        assert!(plan.yards.give.is_empty());
+        assert!(yard_status(&app, &arrow.id).await.status.contains("Put this design into the shipyard"));
+        // Asked to: the design here goes in without the old one ever being loaded.
+        assert_eq!(send(&app, "POST", &format!("/api/designs/{}/yard/push", arrow.id), None).await.0, StatusCode::NO_CONTENT);
+        let plan = report_yard(&app, &game, &yard).await;
+        assert_eq!(plan.yards.give.len(), 1, "{}", yard_status(&app, &arrow.id).await.status);
+        let give = &plan.yards.give[0];
+        assert_eq!((give.replace.as_deref(), give.name.as_str(), give.expect.as_deref()), (Some("ENTITY_SHIP_Old_1"), "Arrow", None));
+    }
+
+    #[tokio::test]
+    async fn a_linked_design_is_told_the_room_its_shipyard_has() {
+        use yard_core::api::{GameYard, YardDesign, YardRoom};
+        let Some((app, _state, _cleanup)) = test_app("room").await else { return };
+        let (_, _, body) = send(&app, "POST", "/api/designs/new", Some(r#"{"name":"Arrow"}"#.into())).await;
+        let arrow: Summary = serde_json::from_slice(&body).unwrap();
+        report(&app, &[]).await;
+        let (_, game_print) = import_into_game(&app, &arrow.id, "Arrow").await;
+        let game = [("Arrow", game_print.as_str())];
+        let mut yard = GameYard {
+            id: "ENTITY_SPACESTATION_Home@123".into(),
+            station: "Home".into(),
+            at: [0, 2, 5],
+            room: true,
+            designs: vec![YardDesign { uid: "ENTITY_SHIP_Old_1".into(), name: "Old".into(), design: None }],
+            ..GameYard::default()
+        };
+        report_yard(&app, &game, &yard).await;
+        let link = serde_json::json!({ "yard": yard.id, "uid": "ENTITY_SHIP_Old_1", "keep": "shipyard" }).to_string();
+        assert_eq!(send(&app, "POST", &format!("/api/designs/{}/yard", arrow.id), Some(link)).await.0, StatusCode::OK);
+        // An agent that does not say how big the shipyard is: nothing to draw.
+        assert_eq!(yard_status(&app, &arrow.id).await.space, None);
+        // The anchor inside the arcs: the bare core fits, in a room as big as the arcs span.
+        yard.space = Some(YardRoom { min: [10, 20, 30], max: [21, 31, 131], axis: 2, anchor: [15, 25, 40], orientation: 0 });
+        report_yard(&app, &game, &yard).await;
+        let room = yard_status(&app, &arrow.id).await.space.expect("the room is passed on");
+        let mut sizes = [0, 1, 2].map(|i| room.max[i] - room.min[i] + 1);
+        assert_eq!(sizes[room.axis.expect("one axis is tested") as usize], 101);
+        sizes.sort();
+        assert_eq!((sizes, room.over), ([11, 11, 101], [0; 6]));
+        // The anchor two blocks before the first arc: the core sticks out by two, on one end.
+        yard.space = Some(YardRoom { min: [10, 20, 30], max: [21, 31, 131], axis: 2, anchor: [15, 25, 28], orientation: 0 });
+        report_yard(&app, &game, &yard).await;
+        let room = yard_status(&app, &arrow.id).await.space.unwrap();
+        assert_eq!((room.over.iter().sum::<i32>(), room.over.iter().filter(|o| **o > 0).count()), (2, 1));
+    }
+
+    #[tokio::test]
     async fn a_design_follows_a_design_in_a_shipyard() {
         use yard_core::api::{GameYard, SyncDirection, YardDesign, YardState};
         let Some((app, state, _cleanup)) = test_app("yard").await else { return };
@@ -2755,7 +3183,7 @@ mod tests {
         // The game's copy of it holds the same blocks: nothing changes here.
         yard.state = YardState::Loaded;
         yard.loaded = Some("ENTITY_SHIP_Arrow_1".into());
-        yard.designs = vec![YardDesign { uid: "ENTITY_SHIP_Arrow_1".into(), name: "Arrow".into() }];
+        yard.designs = vec![YardDesign { uid: "ENTITY_SHIP_Arrow_1".into(), name: "Arrow".into(), design: None }];
         let plan = plan_with(yard.clone(), game.clone()).await;
         assert_eq!(plan.yards.watch, vec!["ENTITY_SHIP_Arrow_1"]);
         assert!(plan.yards.take.is_empty());
@@ -3336,6 +3764,7 @@ mod tests {
                 data_dir: data_dir.clone(),
                 static_dir: PathBuf::from("missing"),
                 sync_token: None,
+                auth: Default::default(),
                 sync_quiet_secs: 0,
             };
             let state = AppState::load(config).await.unwrap();

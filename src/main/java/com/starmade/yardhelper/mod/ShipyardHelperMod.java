@@ -10,6 +10,7 @@ import com.starmade.yardhelper.YardService;
 import com.starmade.yardhelper.agent.OpenAiClient;
 import com.starmade.yardhelper.sync.BlueprintFolder;
 import com.starmade.yardhelper.sync.HttpShipyard;
+import com.starmade.yardhelper.sync.Presence;
 import com.starmade.yardhelper.sync.SyncAgent;
 import org.schema.game.server.controller.BluePrintController;
 
@@ -26,7 +27,10 @@ public class ShipyardHelperMod extends StarMod {
 
     private YardService service;
     private SyncAgent sync;
-    private HttpShipyard shipyard;
+    /** Read by the /shipyard command's own thread. */
+    private volatile HttpShipyard shipyard;
+    private Presence presence;
+    private ShipyardCommand links;
 
     @Override
     public void onEnable() {
@@ -47,6 +51,9 @@ public class ShipyardHelperMod extends StarMod {
 
         StarLoader.registerCommand(new YardCommand(this, service, pump, config));
         StarLoader.registerCommand(new YardDebugCommand(this, pump, config));
+        // The shipyard is only known once the sync has started, so the command asks for it each time.
+        links = new ShipyardCommand(this, pump, () -> shipyard);
+        StarLoader.registerCommand(links);
 
         StarLoader.registerListener(PlayerLeaveWorldEvent.class, new Listener<PlayerLeaveWorldEvent>() {
             @Override
@@ -95,6 +102,9 @@ public class ShipyardHelperMod extends StarMod {
                     new SyncAgent.Settings(config.syncServerName, config.syncIntervalSeconds, config.syncOwner, config.syncOthersCanBuy),
                     work, line -> System.err.println("[Shipyard Helper] " + line), System::currentTimeMillis);
             sync.start();
+            presence = new Presence(new LiveRoster(), shipyard, new PumpThread(pump),
+                    line -> System.err.println("[Shipyard Helper] " + line), System::currentTimeMillis);
+            presence.start();
             logInfo("Blueprint sync on: " + blueprints + " with the shipyard at " + config.syncUrl
                     + " every " + config.syncIntervalSeconds + " s" + (config.syncToken.isEmpty() ? "" : ", with a secret")
                     + (yards == null ? ", shipyards left alone" : ", shipyards: " + config.syncShipyards));
@@ -108,6 +118,8 @@ public class ShipyardHelperMod extends StarMod {
     public void onDisable() {
         // An Error escaping onDisable hangs server shutdown, so catch everything.
         try {
+            if (links != null) links.close();
+            if (presence != null) presence.stop();
             if (sync != null) sync.stop();
             if (shipyard != null) shipyard.close();
         } catch (Throwable t) {

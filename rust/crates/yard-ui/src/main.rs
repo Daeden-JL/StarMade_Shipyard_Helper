@@ -1,5 +1,6 @@
 //! The shipyard web client: open a StarMade blueprint, look at it, edit it.
 
+mod account;
 mod api;
 mod camera;
 mod chat;
@@ -20,7 +21,7 @@ use yard_core::edit::Op;
 
 fn main() {
     console_error_panic_hook::set_once();
-    leptos::mount::mount_to_body(App);
+    leptos::mount::mount_to_body(account::Gate);
 }
 
 /// "12,345".
@@ -159,9 +160,39 @@ struct Drag {
     travelled: i32,
 }
 
+/// The shipyard itself, once whoever is looking may use it.
 #[component]
-fn App() -> impl IntoView {
+pub fn Shipyard() -> impl IntoView {
     let ctx = Ctx::new();
+    // The walk through using a shipyard in the game.
+    let guide = RwSignal::new(false);
+    // The shipyards the game reports, with the designs they hold: looked at
+    // again every few seconds for as long as the page is open.
+    let game_yards = RwSignal::new(Vec::<yard_core::api::GameYard>::new());
+    let look_at_yards = move || {
+        spawn_local(async move {
+            if let Ok(list) = api::game_yards().await {
+                if game_yards.with_untracked(|old| *old != list) {
+                    game_yards.set(list);
+                }
+            }
+        });
+    };
+    look_at_yards();
+    let _ = set_interval_with_handle(look_at_yards, std::time::Duration::from_secs(6));
+    let bring = move |yard: String, uid: String| {
+        ctx.say("Bringing the shipyard's design here...");
+        spawn_local(async move {
+            match api::yard_bring(&yard, &uid).await {
+                Ok(summary) => {
+                    ctx.refresh_designs();
+                    look_at_yards();
+                    ctx.open_design_noting(summary.id, format!("{} is linked to the shipyard's design. It shows a bare core until the game hands its copy over, which takes a few seconds while the design is loaded in its shipyard.", summary.name));
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let new_name = RwSignal::new(String::new());
 
@@ -268,9 +299,40 @@ fn App() -> impl IntoView {
         let axis = |plus: &str, minus: &str| held.with_value(|h| h.contains(plus) as i8 - h.contains(minus) as i8) as f32;
         ctx.steer([axis("KeyD", "KeyA"), axis("KeyE", "KeyQ"), axis("KeyW", "KeyS")], fast);
     };
+    // The panels over the view: each can be put away, and the page remembers.
+    let kept = |key: &str| window().local_storage().ok().flatten().and_then(|s| s.get_item(key).ok().flatten()).is_none_or(|v| v != "closed");
+    let left_open = RwSignal::new(kept("yard.left"));
+    let right_open = RwSignal::new(kept("yard.right"));
+    let keep = |key: &'static str, open: bool| {
+        if let Ok(Some(storage)) = window().local_storage() {
+            let _ = storage.set_item(key, if open { "open" } else { "closed" });
+        }
+    };
+    let set_left = move |open: bool| {
+        left_open.set(open);
+        keep("yard.left", open);
+    };
+    let set_right = move |open: bool| {
+        right_open.set(open);
+        keep("yard.right", open);
+    };
+    // Which of the bar's menus is open: "new" or "add".
+    let menu = RwSignal::new(None::<&'static str>);
     let _ = window_event_listener(leptos::ev::keydown, move |ev| {
         if typing(&ev) {
             return;
+        }
+        // Tab clears the view of both panels, and brings them back.
+        if ev.key() == "Tab" && !(ev.ctrl_key() || ev.meta_key() || ev.alt_key()) {
+            ev.prevent_default();
+            let show = !(left_open.get_untracked() || right_open.get_untracked());
+            set_left(show);
+            set_right(show);
+            return;
+        }
+        if ev.key() == "Escape" && menu.get_untracked().is_some() {
+            ev.prevent_default();
+            return menu.set(None);
         }
         if ev.key() == "Escape" && ctx.looking.get_untracked() {
             ev.prevent_default();
@@ -404,6 +466,7 @@ fn App() -> impl IntoView {
             "8" => ctx.tool.set(Tool::Core),
             "9" => ctx.tool.set(Tool::Clone),
             "0" => ctx.tool.set(Tool::Stretch),
+            "b" => ctx.tool.set(Tool::Bay),
             // The game's activate key.
             "r" => ctx.use_under_pointer(),
             // As in the game's build mode: C selects the block looked at, V
@@ -444,14 +507,19 @@ fn App() -> impl IntoView {
     let shell = RwSignal::new(1u8);
     let straighten = RwSignal::new(true);
     let find_turrets = RwSignal::new(true);
+    // Whether the preview outlines the turrets and barrels the import would dock.
+    let outline_docks = RwSignal::new(true);
     // The block shapes to build with: "cubes", "slopes" or "slabs".
     let shapes = RwSignal::new("cubes".to_string());
     let importing = RwSignal::new(false);
     let as_station = RwSignal::new(false);
     // The model goes into the design on screen rather than becoming a design of its own.
     let into = RwSignal::new(false);
-    let do_import = move || {
+    // With `replace` the result takes the place of the design on screen,
+    // rather than becoming a design of its own.
+    let do_import = move |replace: bool| {
         let Some((name, bytes)) = import.get_untracked() else { return };
+        let target = if replace { ctx.current.with_untracked(|c| c.as_ref().map(|s| s.id.clone())) } else { None };
         if into.get_untracked() {
             let choices = api::ImportChoices { longest: size.get_untracked(), solid: solid.get_untracked(), shell: shell.get_untracked(), up: up.get_untracked(), turn: quarter.get_untracked(), mirror: mirror.get_untracked(), smooth: false, step: 1, station: false, straighten: straighten.get_untracked(), turrets: false, shapes: shapes.get_untracked() };
             import.set(None);
@@ -462,7 +530,7 @@ fn App() -> impl IntoView {
         importing.set(true);
         let station = choices.station;
         spawn_local(async move {
-            match api::start_import(&name, &bytes, &choices).await {
+            match api::start_import(&name, &bytes, &choices, target.as_deref()).await {
                 Ok(started) => {
                     // The dialog makes way for the progress bar.
                     importing.set(false);
@@ -513,7 +581,8 @@ fn App() -> impl IntoView {
             preview_framed.set_value(None);
             return;
         };
-        let choices = api::ImportChoices { longest: size.get(), solid: solid.get(), shell: shell.get(), up: up.get(), turn: quarter.get(), mirror: mirror.get(), smooth: false, step: 1, station: false, straighten: straighten.get(), turrets: false, shapes: shapes.get() };
+        let choices = api::ImportChoices { longest: size.get(), solid: solid.get(), shell: shell.get(), up: up.get(), turn: quarter.get(), mirror: mirror.get(), smooth: false, step: 1, station: false, straighten: straighten.get(), turrets: find_turrets.get(), shapes: shapes.get() };
+        let outline = outline_docks.get();
         preview_note.set("Working out the preview...".into());
         set_timeout(
             move || {
@@ -528,15 +597,27 @@ fn App() -> impl IntoView {
                         return;
                     }
                     let frame = preview_framed.get_value().as_ref() != Some(&file);
-                    let shown = got.and_then(|(sment, longest)| ctx.show_import_preview(&sment, frame).map(|blocks| (blocks, longest)));
+                    let shown = got.and_then(|(sment, longest)| ctx.show_import_preview(&sment, frame, outline).map(|counts| (counts, longest)));
                     match shown {
-                        Ok((blocks, longest)) => {
+                        Ok(((blocks, turrets, barrels), longest)) => {
                             preview_framed.set_value(Some(file));
-                            preview_note.set(if longest < choices.longest {
+                            let mut note = if longest < choices.longest {
                                 format!("Shown {longest} blocks long, to keep the preview quick. At {} long the ship has the same shapes, only finer.", choices.longest)
                             } else {
                                 format!("As it will be built: {} blocks. Drag to turn it, scroll to move nearer.", thousands(blocks))
-                            });
+                            };
+                            if choices.turrets {
+                                note.push_str(&match (turrets, barrels) {
+                                    (0, _) => " No turrets were found in the file.".to_string(),
+                                    (t, b) => format!(
+                                        " {t} turret{} would be docked{}{}.",
+                                        if t == 1 { "" } else { "s" },
+                                        if b > 0 { format!(", {b} with barrels docked in turn") } else { String::new() },
+                                        if outline { if b > 0 { ": turrets outlined in orange, barrels in blue" } else { ": outlined in orange" } } else { "" }
+                                    ),
+                                });
+                            }
+                            preview_note.set(note);
                         }
                         Err(why) => {
                             preview::clear();
@@ -618,7 +699,40 @@ fn App() -> impl IntoView {
         list.truncate(DESIGN_ROWS);
         (list, more)
     });
-    let on_file = move |ev: leptos::ev::Event| {
+    // The design on screen, by name, when an upload could take its place:
+    // the design itself is shown, not an old version of it.
+    let open_name = move || if ctx.viewing.with(Option::is_some) { None } else { ctx.current.with(|c| c.as_ref().map(|s| s.name.clone())) };
+    // A blueprint file waiting for the player to say whether it becomes a
+    // new design or takes the place of the one on screen.
+    let asking = RwSignal::new(None::<(String, Vec<u8>)>);
+    let send_blueprint = move |name: String, bytes: Vec<u8>, replace: bool| {
+        let target = if replace { ctx.current.with_untracked(|c| c.as_ref().map(|s| s.id.clone())) } else { None };
+        let model = !name.to_lowercase().ends_with(".sment");
+        ctx.say(format!("Uploading {name}..."));
+        spawn_local(async move {
+            match api::upload(&name, &bytes, target.as_deref()).await {
+                Ok(summary) => {
+                    ctx.refresh_designs();
+                    if replace {
+                        ctx.open_design_noting(summary.id, format!("{} now holds the uploaded blueprint. What it held before is kept as a version in its history.", summary.name));
+                    } else {
+                        ctx.open_design(summary.id, true);
+                    }
+                }
+                // A zip that holds no blueprint: a 3D model, then.
+                Err(_) if model => {
+                    ctx.say("");
+                    into.set(false);
+                    import.set(Some((name, bytes)));
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    // The file was chosen to take the place of the design on screen.
+    let replacing = RwSignal::new(false);
+    let on_file = move |ev: leptos::ev::Event, replace: bool| {
+        let replace = replace && open_name().is_some();
         let input: HtmlInputElement = event_target(&ev);
         let Some(file) = input.files().and_then(|f| f.get(0)) else { return };
         // Clear the field so choosing the same file again fires another change.
@@ -641,19 +755,19 @@ fn App() -> impl IntoView {
             if model && !lower.ends_with(".zip") {
                 ctx.say("");
                 into.set(false);
+                replacing.set(replace);
                 import.set(Some((name, bytes)));
                 return;
             }
-            match api::upload(&name, &bytes).await {
-                Ok(summary) => {
-                    ctx.refresh_designs();
-                    ctx.open_design(summary.id, true);
-                }
-                Err(_) if model => {
-                    ctx.say("");
-                    import.set(Some((name, bytes)));
-                }
-                Err(e) => ctx.fail(e),
+            // With a design on screen, the player says whether this is a new
+            // design or takes that one's place, unless they said so already.
+            if replace {
+                send_blueprint(name, bytes, true);
+            } else if open_name().is_some() {
+                ctx.say("");
+                asking.set(Some((name, bytes)));
+            } else {
+                send_blueprint(name, bytes, false);
             }
         });
     };
@@ -821,7 +935,10 @@ fn App() -> impl IntoView {
         (list, more)
     });
     view! {
-        <div class="app">
+        <div class="app"
+             class:left-closed=move || !left_open.get()
+             class:right-closed=move || !right_open.get() || current.get().is_none()
+             class:looking=move || ctx.looking.get()>
             <Show when=move || ctx.deleting.get()>
                 <div class="dialog-back" on:click=move |_| ctx.deleting.set(false)>
                     <div class="dialog" on:click=|ev| ev.stop_propagation()>
@@ -840,6 +957,30 @@ fn App() -> impl IntoView {
                         <div class="row">
                             <button class="danger" on:click=move |_| ctx.delete_design()>"Delete"</button>
                             <button class="current" on:click=move |_| ctx.deleting.set(false)>"Cancel"</button>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+            <Show when=move || guide.get()>
+                <account::GameGuide ctx open=guide/>
+            </Show>
+            <Show when=move || asking.with(Option::is_some)>
+                <div class="dialog-back" on:click=move |_| asking.set(None)>
+                    <div class="dialog" on:click=|ev| ev.stop_propagation()>
+                        <h2>"New design, or replace this one?"</h2>
+                        <p>
+                            {move || asking.with(|a| a.as_ref().map(|(name, _)| name.clone()).unwrap_or_default())}
+                            " can become a design of its own, or take the place of "
+                            <strong>{move || open_name().unwrap_or_default()}</strong>
+                            ", the design on screen."
+                        </p>
+                        <p class="empty">"Replaced, the design keeps its name and its link with the game; what it holds now is kept as a version in its history, and can be put back from there."</p>
+                        <div class="row">
+                            <button class="current" on:click=move |_| { if let Some((name, bytes)) = asking.get_untracked() { asking.set(None); send_blueprint(name, bytes, false); } }>"Make a new design"</button>
+                            <button on:click=move |_| { if let Some((name, bytes)) = asking.get_untracked() { asking.set(None); send_blueprint(name, bytes, true); } }>
+                                {move || format!("Replace {}", open_name().unwrap_or_default())}
+                            </button>
+                            <button on:click=move |_| asking.set(None)>"Cancel"</button>
                         </div>
                     </div>
                 </div>
@@ -988,6 +1129,10 @@ fn App() -> impl IntoView {
                             <label class="check" title="Where the file keeps a turret as an object of its own, named for what it is (turret, gun, cannon), it becomes a docked entity on a turret axis; objects named barrel, or long thin ones on the turret, are docked to the turret in turn so they can tilt. Files that do not name their parts come out as one hull: use the Make turret tool on those.">
                                 <input type="checkbox" prop:checked=move || find_turrets.get() on:change=move |ev| find_turrets.set(event_target_checked(&ev))/>
                                 "Make turrets and their barrels docked entities, where the file names them"
+                        </label>
+                        <label class="check" title="In the preview, each turret the import would dock gets an orange outline and its barrels a blue one">
+                            <input type="checkbox" prop:checked=move || outline_docks.get() prop:disabled=move || !find_turrets.get() on:change=move |ev| outline_docks.set(event_target_checked(&ev))/>
+                            "Outline the docked turrets and barrels in the preview"
                             </label>
                         </Show>
                         <label title="Whole blocks only gives stairs wherever the model slants. With wedges, corners, tetras and heptas, each block the surface cuts through gets the shape that fits the model there (a wall slanting across all three directions comes out as heptas and tetras, flush), and the steps that are left are smoothed as the Smooth tool does. Slabs add blocks a quarter, a half and three quarters thick where the surface lies nearly flat, and ramp the treads of shallow steps.">"Block shapes"
@@ -1022,9 +1167,16 @@ fn App() -> impl IntoView {
                             "Make a station instead of a ship"
                         </label>
                         <div class="row">
-                            <button class="current" disabled=move || importing.get() on:click=move |_| do_import()>
-                                {move || if importing.get() { "Working..." } else if into.get() { "Cut it out and place it" } else if as_station.get() { "Make the station" } else { "Make the ship" }}
+                            <button class:current=move || !(replacing.get() && !into.get() && open_name().is_some()) disabled=move || importing.get() on:click=move |_| do_import(false)>
+                                {move || if importing.get() { "Working..." } else if into.get() { "Cut it out and place it" } else if open_name().is_some() { if as_station.get() { "Make a new station" } else { "Make a new ship" } } else if as_station.get() { "Make the station" } else { "Make the ship" }}
                             </button>
+                            <Show when=move || !into.get() && open_name().is_some()>
+                                <button disabled=move || importing.get() class:current=move || replacing.get()
+                                        title="The design on screen keeps its name and gets these blocks; what it holds now is kept as a version in its history"
+                                        on:click=move |_| do_import(true)>
+                                    {move || format!("Replace {}", open_name().unwrap_or_default())}
+                                </button>
+                            </Show>
                             <button disabled=move || importing.get() on:click=move |_| import.set(None)>"Cancel"</button>
                         </div>
                       </div>
@@ -1032,43 +1184,78 @@ fn App() -> impl IntoView {
                 </div>
             </Show>
             <header class="bar">
+                <button class="ghost" class:current=move || left_open.get() title="Show or hide the designs panel. Tab hides and shows both panels."
+                        on:click=move |_| set_left(!left_open.get_untracked())>"☰"</button>
                 <h1>"Shipyard"</h1>
-                <input class="name" type="text" placeholder="New design name" maxlength="48"
-                       prop:value=move || new_name.get()
-                       on:input=move |ev| new_name.set(event_target_value(&ev))
-                       on:keydown=move |ev: leptos::ev::KeyboardEvent| if ev.key() == "Enter" { create(false) }/>
-                <button title="A new ship: just its core" on:click=move |_| create(false)>"New ship"</button>
-                <button title="A new space station: a Build Block to build from, as in the game" on:click=move |_| create(true)>"New station"</button>
-                <label class="button">
-                    "Upload blueprint or 3D model"
-                    <input type="file" on:change=on_file/>
-                </label>
+                <div class="menu-back" class:hidden=move || menu.get().is_none() on:click=move |_| menu.set(None)></div>
+                // What "Replace..." under the design's name opens.
+                <input id="replace-file" type="file" class="hidden" on:change=move |ev| on_file(ev, true)/>
+                <div class="menu">
+                    <button class:current=move || menu.get() == Some("new") title="Start a ship or station, or upload a blueprint or a 3D model"
+                            on:click=move |_| menu.update(|m| *m = if *m == Some("new") { None } else { Some("new") })>"New ▾"</button>
+                    <div class="menu-pop" class:hidden=move || menu.get() != Some("new")>
+                        <input class="name" type="text" placeholder="New design name" maxlength="48"
+                               prop:value=move || new_name.get()
+                               on:input=move |ev| new_name.set(event_target_value(&ev))
+                               on:keydown=move |ev: leptos::ev::KeyboardEvent| if ev.key() == "Enter" { menu.set(None); create(false) }/>
+                        <div class="row">
+                            <button title="A new ship: just its core" on:click=move |_| { menu.set(None); create(false) }>"New ship"</button>
+                            <button title="A new space station: a Build Block to build from, as in the game" on:click=move |_| { menu.set(None); create(true) }>"New station"</button>
+                        </div>
+                        <div class="menu-rule"></div>
+                        <label class="button" title="A blueprint (.sment) is taken as it is; a 3D model is cut into blocks, with a preview of the result">
+                            "Upload blueprint or 3D model"
+                            <input type="file" on:change=move |ev| { menu.set(None); on_file(ev, false) }/>
+                        </label>
+                        <Show when=move || open_name().is_some()>
+                            <label class="button" title="The design on screen keeps its name, its link to the game and its history, and gets what the file holds. What it holds now is kept as a version in its history.">
+                                {move || format!("Replace {} with a file", open_name().unwrap_or_default())}
+                                <input type="file" on:change=move |ev| { menu.set(None); on_file(ev, true) }/>
+                            </label>
+                        </Show>
+                    </div>
+                </div>
                 <Show when=move || current.get().is_some()>
-                    <label class="button" title="Place a blueprint (.sment) or a 3D model (cut into blocks) in the entity on screen: move it, turn it, then lock it in">
-                        "Add a blueprint or model"
-                        <input type="file" on:change=on_piece_file/>
-                    </label>
-                    <button title="Place the main entity of one of the designs here in the entity on screen: move it, turn it, then lock it in"
-                            on:click=move |_| { pick_filter.set(String::new()); picking.set(true); }>"Add a saved design"</button>
-                    <a class="button" download
+                    <div class="menu">
+                        <button class:current=move || menu.get() == Some("add") title="Place a blueprint, a 3D model or a saved design in the entity on screen"
+                                on:click=move |_| menu.update(|m| *m = if *m == Some("add") { None } else { Some("add") })>"Add ▾"</button>
+                        <div class="menu-pop" class:hidden=move || menu.get() != Some("add")>
+                            <label class="button" title="Place a blueprint (.sment) or a 3D model (cut into blocks) in the entity on screen: move it, turn it, then lock it in">
+                                "Add a blueprint or model"
+                                <input type="file" on:change=move |ev| { menu.set(None); on_piece_file(ev) }/>
+                            </label>
+                            <button title="Place the main entity of one of the designs here in the entity on screen: move it, turn it, then lock it in"
+                                    on:click=move |_| { menu.set(None); pick_filter.set(String::new()); picking.set(true); }>"Add a saved design"</button>
+                        </div>
+                    </div>
+                    <a class="button" download title="Download the design as a blueprint file for the game"
                        href=move || current.get().map(|s| format!("/api/designs/{}/file", s.id)).unwrap_or_default()>
                         "Download .sment"
                     </a>
-                    <button title="Undo (Ctrl+Z)"
-                            disabled=move || ctx.viewing.get().is_some() || ctx.history.get().is_some_and(|(undo, _)| undo == 0)
-                            on:click=move |_| ctx.history_step(Op::Undo)>"Undo"</button>
-                    <button title="Redo (Ctrl+Shift+Z)"
-                            disabled=move || ctx.viewing.get().is_some() || ctx.history.get().is_some_and(|(_, redo)| redo == 0)
-                            on:click=move |_| ctx.history_step(Op::Redo)>"Redo"</button>
-                    <span class="sync">{move || if ctx.pending.get() > 0 { "Saving..." } else { "Saved" }}</span>
+                    <span class="pair">
+                        <button title="Undo (Ctrl+Z)"
+                                disabled=move || ctx.viewing.get().is_some() || ctx.history.get().is_some_and(|(undo, _)| undo == 0)
+                                on:click=move |_| ctx.history_step(Op::Undo)>"Undo"</button>
+                        <button title="Redo (Ctrl+Shift+Z)"
+                                disabled=move || ctx.viewing.get().is_some() || ctx.history.get().is_some_and(|(_, redo)| redo == 0)
+                                on:click=move |_| ctx.history_step(Op::Redo)>"Redo"</button>
+                    </span>
+                    <span class="sync" class:busy=move || { ctx.pending.get() != 0 }>{move || if ctx.pending.get() > 0 { "Saving..." } else { "Saved" }}</span>
                 </Show>
                 <Show when=move || current.get().is_some()>
                     <chat::Assistant ctx/>
                 </Show>
-                <span class="game" class:away=move || ctx.game.get().seconds_ago.is_none_or(|s| s > 45)>
-                    {move || game_line(&ctx.game.get())}
-                </span>
                 <span class="status" class:error=move || status.get().1 title=move || status.get().0>{move || status.get().0}</span>
+                <button class="ghost game" class:away=move || ctx.game.get().seconds_ago.is_none_or(|s| s > 45)
+                        title="How to get a shipyard of the game onto this page, step by step"
+                        on:click=move |_| guide.set(true)>
+                    {move || Some(game_line(&ctx.game.get())).filter(|line| !line.is_empty()).unwrap_or_else(|| "Shipyards in the game".into())}
+                </button>
+                <account::AccountMenu/>
+                <Show when=move || current.get().is_some()>
+                    <button class="ghost" class:current=move || right_open.get() title="Show or hide the tools panel. Tab hides and shows both panels."
+                            on:click=move |_| set_right(!right_open.get_untracked())>"Tools"</button>
+                </Show>
             </header>
             <JobBar ctx/>
             <PiecePanel ctx/>
@@ -1078,16 +1265,53 @@ fn App() -> impl IntoView {
                         <DesignInfo ctx/>
                     </Show>
                     <div class="designs">
-                        <h2>"Designs"</h2>
+                        <Show when=move || game_yards.with(|y| !y.is_empty())>
+                            <h2 title="Shipyards on stations the game has loaded right now, and the designs they hold">"In the game's shipyards"</h2>
+                            {move || game_yards.get().into_iter().map(|y| {
+                                use yard_core::api::YardState;
+                                let state = match y.state {
+                                    YardState::Idle => "nothing loaded".to_string(),
+                                    YardState::Loaded => y.loaded.as_ref().and_then(|uid| y.designs.iter().find(|d| d.uid == *uid)).map_or("a design loaded".into(), |d| format!("\"{}\" loaded", d.name)),
+                                    YardState::Busy => "busy".to_string(),
+                                };
+                                let yard_id = y.id.clone();
+                                let none = y.designs.is_empty();
+                                view! {
+                                    <div class="game-yard">
+                                        <div class="yard-name">{format!("{} · shipyard at {}, {}, {}", y.station, y.at[0], y.at[1], y.at[2])} <small>{format!(" ({state})")}</small></div>
+                                        {none.then(|| view! { <div class="empty yard-name">"It holds no design. Make one at its computer in the game, or open a design here and link it."</div> })}
+                                        {y.designs.into_iter().map(|d| {
+                                            let (yard, uid) = (yard_id.clone(), d.uid.clone());
+                                            match d.design.clone() {
+                                                Some(id) => view! {
+                                                    <div class="yard-design">
+                                                        <span>{d.name.clone()}</span>
+                                                        <button title="Open the design here that is linked to it" on:click=move |_| ctx.open_design(id.clone(), true)>"Open"</button>
+                                                    </div>
+                                                }.into_any(),
+                                                None => view! {
+                                                    <div class="yard-design">
+                                                        <span>{d.name.clone()}</span>
+                                                        <button title="Make a design here from the shipyard's, yours, and keep the two in step from then on"
+                                                                on:click=move |_| bring(yard.clone(), uid.clone())>"Bring here"</button>
+                                                    </div>
+                                                }.into_any(),
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                }
+                            }).collect_view()}
+                        </Show>
+                        <h2>"Designs" <small>{move || designs.with(|d| if d.is_empty() { String::new() } else { format!(" {}", d.len()) })}</small></h2>
                         <Show when=move || designs.get().is_empty()>
-                            <p class="empty">"Nothing here yet. Start a new ship or station, or upload a blueprint."</p>
+                            <p class="empty">"Nothing here yet. Open New, above, to start a ship or station, or to upload a blueprint."</p>
                         </Show>
                         <Show when=move || { designs.with(|d| d.len() > 8) }>
                             <input class="search" type="search" placeholder="Filter designs"
                                    prop:value=move || filter.get()
                                    on:input=move |ev| filter.set(event_target_value(&ev))/>
                         </Show>
-                        <For each=move || listed.get().0 key=|d| (d.id.clone(), d.blocks, d.name.clone(), d.sync) let:d>
+                        <For each=move || listed.get().0 key=|d| (d.id.clone(), d.blocks, d.name.clone(), d.sync, d.owner.clone(), d.read_only, d.yard.clone().map(|y| (y.station, y.at, y.in_step))) let:d>
                             {
                                 let id = d.id.clone();
                                 let id_for_class = d.id.clone();
@@ -1099,6 +1323,13 @@ fn App() -> impl IntoView {
                                         <small>
                                             {(d.entity_type == Some(yard_core::convert::STATION)).then_some("Station, ")}
                                             {thousands(d.blocks)} " blocks"
+                                            {d.owner.clone().map(|owner| format!(" · {owner}"))}
+                                            {d.yard.clone().map(|y| view! {
+                                                <span class="yard-tag" class:waiting=!y.in_step title=y.status.clone()>
+                                                    {format!("⚓ {} · shipyard at {}, {}, {}", y.station, y.at[0], y.at[1], y.at[2])}
+                                                </span>
+                                            })}
+                                            {d.read_only.then_some(" · view only")}
                                             {d.sync.map(|s| view! {
                                                 <span class="sync" class:waiting=s == SyncStatus::Waiting
                                                       class:off=matches!(s, SyncStatus::Off | SyncStatus::Gone)>
@@ -1120,7 +1351,7 @@ fn App() -> impl IntoView {
                             on:mousedown=on_down on:mousemove=on_move on:mouseup=on_up on:mouseleave=on_leave on:dblclick=on_double
                             on:wheel=on_wheel on:contextmenu=move |ev: leptos::ev::MouseEvent| ev.prevent_default()/>
                     <Show when=move || current.get().is_none()>
-                        <div class="drop">"Start a new ship or upload a StarMade blueprint (.sment)."</div>
+                        <div class="drop">"Open New, top left, to start a ship or station, or to upload a StarMade blueprint (.sment) or a 3D model."</div>
                     </Show>
                     {move || ctx.viewing.get().map(|v| view! { <VersionBanner version=v ctx/> })}
                     {move || ctx.core_preview.get().map(|p| view! { <CorePreviewBanner preview=p ctx/> })}
@@ -1150,7 +1381,7 @@ fn App() -> impl IntoView {
                         {move || if ctx.looking.get() {
                             "Mouse look: move the mouse to look round, click to use the tool on the block in the middle, W A S D E Q to move, Esc to stop".to_string()
                         } else if ctx.entity_path.get() == work::WHOLE {
-                            "The whole design, for looking at".to_string()
+                            "The whole design: for looking at, and for swapping a material everywhere (right)".to_string()
                         } else {
                             format!("{}. Middle-click picks a block", ctx.tool.get().help(ctx.swap.get()))
                         }}
@@ -1188,6 +1419,35 @@ fn YardLink(ctx: Ctx) -> impl IntoView {
                         {format!(" (at {}, {}, {})", link.at[0], link.at[1], link.at[2])}
                     </div>
                     <div class="sync" class:waiting=!link.in_step>{link.status.clone()}</div>
+                    {match link.space {
+                        Some(room) => {
+                            let sides = ["-X", "+X", "-Y", "+Y", "-Z", "+Z"];
+                            let over: Vec<String> = (0..6).filter(|s| room.over[*s] > 0)
+                                .map(|s| format!("{} past the {} end", room.over[s], sides[s])).collect();
+                            let size = [0, 1, 2].map(|i| room.max[i] - room.min[i] + 1);
+                            let too_big = !over.is_empty();
+                            let fits = match (too_big, room.axis) {
+                                (true, _) => format!("Too big for the shipyard: {} (blocks of the main entity).", over.join(", ")),
+                                (false, Some(axis)) => format!("Fits the shipyard along {}, the length the game tests.", ["X", "Y", "Z"][axis as usize % 3]),
+                                (false, None) => "Fits the shipyard.".to_string(),
+                            };
+                            view! {
+                                <label class="check" title="Draws the room the shipyard's arcs span around this design, placed as the game docks it: the core in the shipyard's anchor block. A side the design sticks out of is crossed in red. Shown on the main entity and on the whole design.">
+                                    <input type="checkbox" prop:checked=move || ctx.yard_outline.get()
+                                           on:change=move |ev| { ctx.yard_outline.set(event_target_checked(&ev)); ctx.refresh_overlay(); ctx.redraw(); }/>
+                                    {format!("Show the shipyard's room ({} x {} x {})", size[0], size[1], size[2])}
+                                </label>
+                                <div class="sync" class:waiting=too_big>{fits}</div>
+                            }.into_any()
+                        }
+                        None => view! {
+                            <div class="note" title="The game says how big a shipyard is while its station is loaded: a player has to be near it.">"The shipyard's room shows here once the game reports it."</div>
+                        }.into_any(),
+                    }}
+                    {(!link.in_step).then(|| view! {
+                        <button class="link" title="This design takes the place of the shipyard's, whatever that one holds, as soon as the shipyard has nothing loaded. Use it when the game will not load the shipyard's design, for instance because its core is in the wrong place."
+                                on:click=move |_| ctx.push_yard()>"Put this design into the shipyard"</button>
+                    })}
                     <button class="link" title="Stop following the shipyard design; both keep what they hold"
                             on:click=move |_| ctx.unlink_yard()>"Unlink from the shipyard"</button>
                 }.into_any(),
@@ -1417,6 +1677,8 @@ fn ConvertKind(ctx: Ctx) -> impl IntoView {
 
 #[component]
 fn DesignInfo(ctx: Ctx) -> impl IntoView {
+    // The owner being typed, while an administrator changes it.
+    let owner_edit = RwSignal::new(None::<String>);
     let id = Memo::new(move |_| ctx.current.with(|c| c.as_ref().map(|s| s.id.clone()).unwrap_or_default()));
     let status = Memo::new(move |_| ctx.sync_of(&id.get()));
     // Read one thing of the open design, re-read when the design changes.
@@ -1455,6 +1717,38 @@ fn DesignInfo(ctx: Ctx) -> impl IntoView {
         <div class="info">
             <div class="name">{move || of(ctx, |s| s.name.clone())}</div>
             <div class="empty">{move || of(ctx, |s| thousands(s.blocks))} " blocks"</div>
+            <Show when=move || account::Account::get().is_some_and(|me| me.auth)>
+                <div class="empty owner-line">
+                    {move || match of(ctx, |s| s.owner.clone()) { Some(owner) => format!("Belongs to {owner}"), None => "Belongs to nobody".to_string() }}
+                    <Show when=move || account::Account::get().is_some_and(|me| me.admin)>
+                        <button class="link" title="Give the design to a player, by their name in the game; an empty name makes it nobody's"
+                                on:click=move |_| owner_edit.update(|e| *e = if e.is_some() { None } else { Some(of(ctx, |s| s.owner.clone()).unwrap_or_default()) })>"Change..."</button>
+                    </Show>
+                </div>
+                <Show when=move || owner_edit.with(Option::is_some)>
+                    <form class="rename" on:submit=move |ev| {
+                        ev.prevent_default();
+                        let Some(id) = ctx.current.with_untracked(|c| c.as_ref().map(|s| s.id.clone())) else { return };
+                        let player = owner_edit.get_untracked().unwrap_or_default().trim().to_string();
+                        spawn_local(async move {
+                            let named = Some(player.as_str()).filter(|p| !p.is_empty());
+                            match api::admin_owner(&id, named).await {
+                                Ok(()) => {
+                                    ctx.current.update(|c| if let Some(s) = c { s.owner = named.map(str::to_string) });
+                                    owner_edit.set(None);
+                                    ctx.refresh_designs();
+                                }
+                                Err(why) => ctx.fail(why),
+                            }
+                        });
+                    }>
+                        <input type="text" placeholder="Player name (empty: nobody)" maxlength="64"
+                               prop:value=move || owner_edit.get().unwrap_or_default()
+                               on:input=move |ev| owner_edit.set(Some(event_target_value(&ev)))/>
+                        <div class="row"><button type="submit">"Set the owner"</button></div>
+                    </form>
+                </Show>
+            </Show>
             {move || ctx.dims.with(|d| d.whole).map(|size| view! {
                 <div class="empty" title="The space the design takes up in blocks: across (X), up (Y) and from back to front (Z), with every docked entity at rest where it docks. Turrets that turn can sweep a little further.">
                     {format!("{} wide × {} high × {} long", size[0], size[1], size[2])}
@@ -1483,6 +1777,12 @@ fn DesignInfo(ctx: Ctx) -> impl IntoView {
                                   on:click=move |_| ctx.renaming.set(Some(of(ctx, |s| s.name.clone())))>"Rename..."</button>
                           <button class="link" title="Make a copy of this design at another size, larger or smaller, as a new design"
                                   on:click=move |_| scaling.set(Some("1/2".to_string()))>"Scale..."</button>
+                          <button class="link" title="Upload a blueprint or a 3D model to take the place of what this design holds. It keeps its name, its link to the game and its history, where what it holds now is kept as a version."
+                                  on:click=move |_| {
+                                      if let Some(input) = document().get_element_by_id("replace-file").and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+                                          input.click();
+                                      }
+                                  }>"Replace..."</button>
                           <button class="link-danger" title="Remove this blueprint from the shipyard" on:click=move |_| ctx.deleting.set(true)>"Delete design..."</button>
                       </div>
                       <Show when=move || scaling.with(Option::is_some)>
@@ -1548,7 +1848,7 @@ fn DesignInfo(ctx: Ctx) -> impl IntoView {
             <h2>"Entities"</h2>
             <Show when=move || { of(ctx, |s| s.entities.len()) > 1 }>
                 <button class="entity" class:current=move || ctx.entity_path.get() == work::WHOLE
-                        title="Every docked entity in its place on the main one. For looking, and for trying how the docked parts move."
+                        title="Every docked entity in its place on the main one. For looking, for trying how the docked parts move, and for swapping a material through the whole design."
                         on:click=move |_| ctx.show_entity(work::WHOLE.to_string(), true)>
                     "Whole design"
                     <br/>
@@ -1606,7 +1906,7 @@ fn DesignInfo(ctx: Ctx) -> impl IntoView {
                             let label = name.clone();
                             view! {
                                 <tr class="pick" class:current=move || ctx.highlight.get() == Some(id)
-                                    title="Click to mark these blocks through the entity"
+                                    title=move || if ctx.entity_path.get() == work::WHOLE { "Click to choose this material to swap out through the whole design" } else { "Click to mark these blocks through the entity" }
                                     on:click=move |_| ctx.used_block_clicked(id, name.clone())>
                                     <td>{label}</td><td>{thousands(count)}</td>
                                 </tr>

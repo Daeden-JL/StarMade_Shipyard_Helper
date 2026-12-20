@@ -6,8 +6,14 @@ import java.util.List;
 
 /** The shipyard's side of the exchange, as the agent talks to it. */
 public interface Shipyard {
-    /** A design the shipyard wants put into the game. */
-    record Fetch(String design, String name, String print) {
+    /**
+     * A design the shipyard wants put into the game. The owner is the player it belongs to in a
+     * shipyard with accounts, for a blueprint new to the catalog; empty to go by the mod's setting.
+     */
+    record Fetch(String design, String name, String print, String owner) {
+        public Fetch(String design, String name, String print) {
+            this(design, name, print, "");
+        }
     }
 
     /** A design in a game shipyard, to upload: it changed there. */
@@ -26,8 +32,16 @@ public interface Shipyard {
     }
 
     /** What to do with designs in game shipyards. */
-    record YardPlan(List<String> watch, List<YardTake> take, List<YardGive> give) {
+    /** A shipyard design to call by another name; its unique name stays. */
+    record YardRename(String yard, String uid, String name) {
+    }
+
+    record YardPlan(List<String> watch, List<YardTake> take, List<YardGive> give, List<YardRename> rename) {
         public static final YardPlan NONE = new YardPlan(List.of(), List.of(), List.of());
+
+        public YardPlan(List<String> watch, List<YardTake> take, List<YardGive> give) {
+            this(watch, take, give, List.of());
+        }
     }
 
     /** What the shipyard asks for after hearing what the game has. */

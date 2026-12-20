@@ -4,6 +4,7 @@
 //! a design contains.
 
 pub mod api;
+pub mod bay;
 pub mod block;
 pub mod blueprint;
 pub mod bytes;

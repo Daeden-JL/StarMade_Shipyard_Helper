@@ -3,11 +3,13 @@ package com.starmade.yardhelper.sync;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -50,6 +52,11 @@ public final class SyncAgent {
 
         /** Makes the game read its blueprint folder again. */
         void rescan() throws Exception;
+
+        /** The owner the catalog names for each blueprint that has one, by blueprint name. */
+        default Map<String, String> owners() throws Exception {
+            return Map.of();
+        }
     }
 
     public record Settings(String serverName, int intervalSeconds, String owner, boolean othersCanBuy) {
@@ -84,6 +91,9 @@ public final class SyncAgent {
     /** Things that failed for now, with when to try again. */
     private final Map<String, long[]> retries = new HashMap<>();
     private String lastTrouble = "";
+    /** The catalog's owners as last read, kept for a round in which they cannot be read. */
+    private Map<String, String> owners = Map.of();
+    private String lastOwnerTrouble = "";
     private int serial;
 
     private volatile boolean stopping;
@@ -174,7 +184,7 @@ public final class SyncAgent {
      */
     public boolean round() throws IOException {
         if (!server.running()) return false;
-        List<BlueprintFolder.Listed> listed = folder.list(clock.getAsLong(), QUIET_MILLIS);
+        List<BlueprintFolder.Listed> listed = withOwners(folder.list(clock.getAsLong(), QUIET_MILLIS));
         List<Shipyard.Reported> reported = null;
         if (yards != null) {
             try {
@@ -211,6 +221,30 @@ public final class SyncAgent {
             moved |= guarded("yards", "exchanging shipyard designs", () -> yards.act(plan.yards(), catalog));
         }
         return moved;
+    }
+
+    /** The listing with the owner the game's catalog names for each blueprint. The catalog is read on the server thread. */
+    private List<BlueprintFolder.Listed> withOwners(List<BlueprintFolder.Listed> listed) {
+        String trouble = "";
+        try {
+            // The catalog matches names without regard to letter case.
+            Map<String, String> read = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            read.putAll(server.call(catalog::owners, SERVER_THREAD_WAIT));
+            owners = read;
+        } catch (Exception e) {
+            trouble = String.valueOf(e);
+        }
+        if (!trouble.equals(lastOwnerTrouble)) {
+            if (!trouble.isEmpty()) log.accept("Sync: could not read the catalog's owners, going by the ones last read: " + trouble);
+            lastOwnerTrouble = trouble;
+        }
+        if (owners.isEmpty()) return listed;
+        List<BlueprintFolder.Listed> out = new ArrayList<>(listed.size());
+        for (BlueprintFolder.Listed l : listed) {
+            String owner = owners.get(l.name());
+            out.add(owner == null || owner.isBlank() ? l : new BlueprintFolder.Listed(l.name(), l.print(), l.busy(), owner.trim()));
+        }
+        return out;
     }
 
     /** The fingerprint a blueprint was just reported with, or null if it was busy or is not there. */
@@ -320,7 +354,7 @@ public final class SyncAgent {
 
             String outcome;
             try {
-                outcome = server.call(() -> place(top, name), SERVER_THREAD_WAIT);
+                outcome = server.call(() -> place(top, name, fetch.owner()), SERVER_THREAD_WAIT);
             } catch (Unwelcome e) {
                 return refuse(fetch, String.valueOf(e.getCause()));
             }
@@ -346,12 +380,15 @@ public final class SyncAgent {
     }
 
     /** On the server thread: swap the blueprint in and list it. Undone if the game cannot read it. */
-    private String place(Path staged, String name) throws Exception {
+    private String place(Path staged, String name, String designOwner) throws Exception {
+        // A blueprint new to the catalog is entered as the player's the design belongs to in the
+        // shipyard, so they can use it in the game; without one, as the owner the mod is set to.
+        String owner = designOwner == null || designOwner.isBlank() ? settings.owner() : designOwner.trim();
         if (Files.exists(folder.path(name + "Tmp"))) throw new IOException("the game is saving \"" + name + "\" right now");
         long now = clock.getAsLong();
         Path backup = folder.install(staged, name, backups, now);
         try {
-            return catalog.publish(name, settings.owner(), settings.othersCanBuy());
+            return catalog.publish(name, owner, settings.othersCanBuy());
         } catch (Throwable t) {
             try {
                 folder.undoInstall(name, backup, rejected, now);

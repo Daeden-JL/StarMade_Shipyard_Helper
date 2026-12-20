@@ -101,7 +101,7 @@ pub(super) fn decide(id: &str, link: &YardLink, design: &DesignView, catalog: &I
         if !yard.room {
             return wait("The shipyard needs a free slot in its inventory to take the design.");
         }
-        let name = link.name.clone().unwrap_or_else(|| design.name.clone());
+        let name = design.name.clone();
         let expect = if link.keep_here { None } else { link.ship.clone() };
         Step::Give(YardGive { design: id.to_string(), yard: yard.id.clone(), replace, name, blueprint, print, expect })
     };
@@ -115,7 +115,19 @@ pub(super) fn decide(id: &str, link: &YardLink, design: &DesignView, catalog: &I
         return wait("The design is no longer in the shipyard. Unlink it, or link it to another.");
     }
     if yard.loaded.as_ref() != Some(uid) || yard.state != YardState::Loaded {
-        return wait("Load the design in its shipyard to sync it.");
+        // Not loaded, so nothing can have changed in the shipyard since it
+        // was last read. A design that changed here, or that was linked to
+        // win, goes in as soon as the shipyard is free: it need not be
+        // loaded first, which the game may not even be able to do (a design
+        // whose core is in the wrong place for its shipyard, say).
+        let wins = link.keep_here || (link.ship.is_some() && link.design.as_ref() != Some(&design.print));
+        if !wins {
+            return wait("Load the design in its shipyard to sync it. If the shipyard cannot load it, choose \"Put this design into the shipyard\" below.");
+        }
+        if yard.state != YardState::Idle {
+            return wait("Waiting for the shipyard to be free: unload its design to let this one in.");
+        }
+        return give(Some(uid.clone()));
     }
     let swap = || {
         if yard.in_use {
@@ -239,6 +251,20 @@ impl Sync {
             let catalog = Self::in_catalog(state, design, Some(game));
             if let Some(uid) = &link.uid {
                 out.watch.push(uid.clone());
+                // A linked design goes by one name: the shipyard's design is
+                // called what the design here is called, also after a rename.
+                let held = yards.and_then(|yards| yards.iter().find(|y| y.id == link.yard)).and_then(|y| y.designs.iter().find(|d| d.uid == *uid));
+                if let Some(held) = held {
+                    if held.name != design.name {
+                        out.rename.push(yard_core::api::YardRename { yard: link.yard.clone(), uid: uid.clone(), name: design.name.clone() });
+                    }
+                    if link.name.as_deref() != Some(held.name.as_str()) {
+                        if let Some(l) = state.yards.get_mut(&id) {
+                            l.name = Some(held.name.clone());
+                            changed = true;
+                        }
+                    }
+                }
             }
             match decide(&id, &link, design, &catalog, yards, now) {
                 Step::Take(take) => out.take.push(take),
@@ -276,16 +302,46 @@ impl Sync {
         if let Some(trouble) = &link.trouble {
             status = format!("{status} Last attempt: {trouble}");
         }
-        Some(YardLinkInfo { station: link.station.clone(), at: link.at, name: link.name.clone(), in_step, status })
+        // The room the shipyard has, around the design's core, and where
+        // the main entity sticks out of it on the sides the game tests.
+        let space = yards.as_deref().and_then(|yards| yards.iter().find(|y| y.id == link.yard)).and_then(|y| y.space).map(|room| {
+            let (min, max, axis) = yard_core::dock::shipyard_room(room.min, room.max, room.anchor, room.orientation, room.axis);
+            let mut over = [0; 6];
+            if let Some((main_min, main_max)) = summary.entities.first().and_then(|main| Some((main.min?, main.max?))) {
+                for a in 0..3 {
+                    if axis.is_none_or(|tested| tested as usize == a) {
+                        over[2 * a] = (min[a] - main_min[a]).max(0);
+                        over[2 * a + 1] = (main_max[a] - max[a]).max(0);
+                    }
+                }
+            }
+            yard_core::api::YardSpace { min, max, axis, over }
+        });
+        Some(YardLinkInfo { station: link.station.clone(), at: link.at, name: link.name.clone(), in_step, status, space })
     }
 
-    /// The shipyards in the game's last report.
+    /// The shipyards in the game's last report, each of their designs with
+    /// the design here that is linked to it.
     pub fn yards(&self) -> Vec<GameYard> {
         let mut yards = self.yards_seen.lock().unwrap().clone().unwrap_or_default();
+        let state = self.state.lock().unwrap();
         for y in &mut yards {
             y.loaded_print = None;
+            for held in &mut y.designs {
+                held.design = state.yards.iter().find(|(_, l)| l.yard == y.id && l.uid.as_deref() == Some(held.uid.as_str())).map(|(id, _)| id.clone());
+            }
         }
         yards
+    }
+
+    /// A link just made for a design that was made for it: what the design
+    /// holds now is nothing to keep when the shipyard's design comes in.
+    pub fn link_is_fresh(&self, id: &str, print: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(link) = state.yards.get_mut(id) {
+            link.design = Some(print.to_string());
+            self.persist(&state);
+        }
     }
 
     /// Links a design to a design in a shipyard, or to a new one made from it.
@@ -326,6 +382,22 @@ impl Sync {
         state.yards.insert(id.to_string(), link);
         self.persist(&state);
         Ok(())
+    }
+
+    /// Says that the design here is to take the place of the shipyard design
+    /// it is linked to, whatever either holds: the way out when the shipyard
+    /// cannot load its design. False if it is not linked to one.
+    pub fn push_yard(&self, id: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(link) = state.yards.get_mut(id).filter(|l| l.uid.is_some()) else { return false };
+        link.keep_here = true;
+        link.giving = None;
+        link.trouble = None;
+        tracing::info!("design {id} is to replace the shipyard design it is linked to");
+        self.persist(&state);
+        // On to the game's catalog without waiting to be left alone.
+        self.rushed.lock().unwrap().insert(id.to_string(), Instant::now());
+        true
     }
 
     /// Ends a design's link to a shipyard design. Both keep what they hold.
@@ -475,15 +547,17 @@ mod tests {
 
     fn yard(state: YardState, loaded: Option<&str>, print: Option<&str>) -> GameYard {
         GameYard {
+            faction: 0,
             id: "STATION@1".into(),
             station: "Home".into(),
             at: [0, 0, 1],
             state,
             in_use: false,
             room: true,
-            designs: vec![YardDesign { uid: "ENTITY_SHIP_a".into(), name: "Arrow".into() }],
+            designs: vec![YardDesign { uid: "ENTITY_SHIP_a".into(), name: "Arrow".into(), design: None }],
             loaded: loaded.map(str::to_string),
             loaded_print: print.map(str::to_string),
+            space: None,
         }
     }
 
@@ -533,9 +607,20 @@ mod tests {
         assert_eq!(kind(&decide(&linked("p1", "s1"), "p2", &aboard)), "wait");
         let behind = super::decide("d", &linked("p1", "s1"), &design("p2"), &in_catalog(None), Some(&loaded("s1")), 0);
         assert_eq!(behind, Step::Wait("Waiting for this design to reach the game's catalog.".into()));
-        // Nothing moves while the design is not loaded, or before it was read.
+        // Changed here while the design lies unloaded in a free shipyard: it
+        // is replaced where it lies. Unchanged here, nothing moves, and a link
+        // that has never read the shipyard's design waits for it to be loaded.
         let unloaded = [yard(YardState::Idle, None, None)];
-        assert_eq!(kind(&decide(&linked("p1", "s1"), "p2", &unloaded)), "wait");
+        let Step::Give(give) = decide(&linked("p1", "s1"), "p2", &unloaded) else { panic!() };
+        assert_eq!(give.replace.as_deref(), Some("ENTITY_SHIP_a"));
+        assert_eq!(kind(&decide(&linked("p1", "s1"), "p1", &unloaded)), "wait");
+        let never_read = YardLink { ship: None, design: None, ..linked("", "") };
+        assert_eq!(kind(&decide(&never_read, "p2", &unloaded)), "wait");
+        // Not while the shipyard has another design loaded.
+        let mut other = loaded("s9");
+        other[0].loaded = Some("ENTITY_SHIP_b".into());
+        assert_eq!(kind(&decide(&linked("p1", "s1"), "p2", &other)), "wait");
+        // Nothing moves before a loaded design was read.
         let unread = [yard(YardState::Loaded, Some("ENTITY_SHIP_a"), None)];
         assert_eq!(kind(&decide(&linked("p1", "s1"), "p2", &unread)), "wait");
         // Nor while the station is away, or the design is gone from the shipyard.

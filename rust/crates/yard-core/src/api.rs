@@ -143,6 +143,18 @@ pub struct Summary {
     /// connected; not part of what is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<SyncStatus>,
+    /// The player the design belongs to, where the shipyard has accounts.
+    /// Filled in by the server when it answers; not part of what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// The one asking may look at the design but not change it. Filled in by
+    /// the server when it lists designs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// The shipyard in the game whose design this one is linked to. Filled
+    /// in by the server when it answers; not part of what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yard: Option<YardLinkInfo>,
 }
 
 impl Summary {
@@ -194,6 +206,9 @@ impl Summary {
             epoch: 0,
             entity_type: Some(bp.root.header.entity_type),
             sync: None,
+            owner: None,
+            read_only: false,
+            yard: None,
         }
     }
 }
@@ -539,6 +554,10 @@ pub struct GameBlueprint {
     /// because a blueprint missing from the report counts as deleted.
     #[serde(default)]
     pub busy: bool,
+    /// The player the game's catalog says the blueprint belongs to. Empty
+    /// from an agent that does not say.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
 }
 
 /// A game server's agent saying what the game has. Sent every few seconds,
@@ -565,6 +584,10 @@ pub struct GameYard {
     pub station: String,
     /// Where the shipyard's computer is on the station.
     pub at: [i32; 3],
+    /// The faction the station belongs to, as the game numbers it; 0 for
+    /// none, or from an agent that does not say.
+    #[serde(default)]
+    pub faction: i32,
     pub state: YardState,
     /// A player is aboard the loaded design, so it must not be swapped out.
     #[serde(default)]
@@ -582,6 +605,37 @@ pub struct GameYard {
     /// for a design the plan asked to watch.
     #[serde(default)]
     pub loaded_print: Option<String>,
+    /// The room the shipyard has for a design, where the agent says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<YardRoom>,
+}
+
+/// The room a shipyard has, in the station's block positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YardRoom {
+    /// The box the shipyard's arcs span; `max` is one past the last block.
+    pub min: [i32; 3],
+    pub max: [i32; 3],
+    /// The axis the arcs are lined up along (0, 1, 2 for x, y, z): the only
+    /// one the game tests a design against. -1 where it tests all three.
+    pub axis: i32,
+    /// The anchor block a design's core sits in, and its orientation.
+    pub anchor: [i32; 3],
+    pub orientation: u8,
+}
+
+/// The room a design's shipyard has for it, in the design's own block
+/// positions (its core at the origin), and how the design does in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YardSpace {
+    /// The first and last block of the room on each axis.
+    pub min: [i32; 3],
+    pub max: [i32; 3],
+    /// The design's axis the game tests its length along; None for all three.
+    pub axis: Option<u8>,
+    /// How many blocks the main entity sticks out on the tested sides:
+    /// -x, +x, -y, +y, -z, +z.
+    pub over: [i32; 6],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,6 +657,10 @@ pub struct YardDesign {
     pub uid: String,
     /// The name the shipyard shows.
     pub name: String,
+    /// The design here that is linked to it, if one is. Filled in by the
+    /// server when it answers a browser; an agent does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<String>,
 }
 
 /// The answer to a report: what the agent should hand over and take in.
@@ -627,6 +685,20 @@ pub struct YardPlan {
     pub take: Vec<YardTake>,
     /// Blueprints from the game's catalog to put into a shipyard as a design.
     pub give: Vec<YardGive>,
+    /// Shipyard designs to call by another name: that of the design here
+    /// each is linked to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rename: Vec<YardRename>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct YardRename {
+    /// The shipyard, by [`GameYard::id`].
+    pub yard: String,
+    /// The shipyard design's unique name, which stays as it is.
+    pub uid: String,
+    /// The name the shipyard should show for it.
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -706,6 +778,9 @@ pub struct YardLinkInfo {
     pub in_step: bool,
     /// What is happening or what it waits for, for people to read.
     pub status: String,
+    /// The room the shipyard has for the design, once the game has said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<YardSpace>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -716,6 +791,20 @@ pub struct SyncFetch {
     /// The design's fingerprint right now. An agent whose game refused this
     /// very version can tell without downloading it again.
     pub print: String,
+    /// The player the design belongs to here, where the shipyard has
+    /// accounts: a blueprint new to the game's catalog is entered as theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// A request to bring a design held in a shipyard here as a new design,
+/// linked to it from then on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct YardBring {
+    /// By [`GameYard::id`].
+    pub yard: String,
+    /// The shipyard design's unique name.
+    pub uid: String,
 }
 
 /// The agent confirming that a fetched design is now in the game's catalog.
@@ -821,3 +910,137 @@ pub struct ImportResult {
     /// Things the player should know about how the model was read.
     pub notes: Vec<String>,
 }
+
+// ---- accounts ----
+
+/// What administrators choose for everyone else.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessSettings {
+    /// Signing in with a password or an email link needs the player to be in
+    /// the game at that moment. (A link asked for in the game always does.)
+    pub require_online: bool,
+    /// Members of a faction see each other's designs.
+    pub faction_see: bool,
+    /// And may change them.
+    pub faction_edit: bool,
+    /// Every player sees every owned design.
+    pub see_all: bool,
+    /// Designs nobody owns (brought in before there were accounts) are seen by every player.
+    pub unowned_see: bool,
+    /// And may be changed by every player.
+    pub unowned_edit: bool,
+    /// Players may start new designs and upload blueprints.
+    pub create: bool,
+    /// Players may make designs from 3D models.
+    pub import: bool,
+    /// Players may ask the assistant to build.
+    pub assistant: bool,
+    /// Players may delete their own designs.
+    pub delete: bool,
+    /// Players may switch the exchange with the game and link designs to shipyards in it.
+    pub sync: bool,
+}
+
+impl Default for AccessSettings {
+    fn default() -> Self {
+        Self { require_online: true, faction_see: true, faction_edit: true, see_all: false, unowned_see: false, unowned_edit: false, create: true, import: true, assistant: true, delete: true, sync: true }
+    }
+}
+
+/// The signed-in account, as its own browser is told.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Me {
+    /// False when the shipyard is open to everyone: nothing else matters then.
+    pub auth: bool,
+    pub signed_in: bool,
+    pub email: Option<String>,
+    pub player: Option<String>,
+    pub has_password: bool,
+    pub admin: bool,
+    pub faction: Option<String>,
+    /// The player is in the game now.
+    pub online: bool,
+    /// The game's agent has been heard from lately.
+    pub game: bool,
+    /// Email links can be sent.
+    pub mail: bool,
+    pub settings: AccessSettings,
+}
+
+/// An account, as administrators see it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserInfo {
+    pub id: String,
+    pub email: Option<String>,
+    pub player: Option<String>,
+    pub admin: bool,
+    pub online: bool,
+    pub faction: Option<String>,
+    pub designs: usize,
+}
+
+/// A code to type in the game's chat, which links the player who types it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkCode {
+    pub code: String,
+    pub minutes: u64,
+    /// With a code for a browser nobody is signed in on: what that browser
+    /// shows to be signed in once a player has typed the code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+}
+
+/// What administrators see.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminView {
+    pub settings: AccessSettings,
+    pub users: Vec<UserInfo>,
+    /// The administrators the server's configuration names.
+    pub admins: Vec<String>,
+    /// Designs that belong to nobody.
+    pub unowned: usize,
+    #[serde(default)]
+    pub mail: MailView,
+}
+
+/// How mail is set up, as administrators see it. The password is never sent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MailView {
+    /// A mail server is set, so sign-in links can go out by email.
+    pub on: bool,
+    /// It is the one from the server's configuration, not one set on the page.
+    pub from_config: bool,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub from: String,
+    pub has_password: bool,
+}
+
+/// The mail server administrators set on the page.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MailChange {
+    pub host: String,
+    /// 587 (STARTTLS) if 0; 465 for TLS from the start.
+    #[serde(default)]
+    pub port: u16,
+    /// Empty for a server that asks for no sign-in.
+    #[serde(default)]
+    pub user: String,
+    /// Empty to keep the password there is.
+    #[serde(default)]
+    pub password: String,
+    /// The address mail comes from: "Shipyard <shipyard@example.com>".
+    pub from: String,
+}
+
+/// What the agent tells the player in the game's chat.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToPlayer {
+    /// A link to open, if there is one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    pub message: String,
+}
+

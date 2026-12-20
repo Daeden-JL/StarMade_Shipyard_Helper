@@ -1408,6 +1408,58 @@ mod tests {
         assert!(!y.sim.busy());
     }
 
+    /// A bay as [`crate::bay`] lays it out, built into a ship, with a rider
+    /// docked on the first block of its track in.
+    fn bay_yard(bay: &crate::bay::Bay) -> (Yard, crate::bay::Layout) {
+        let k = kinds();
+        let made = crate::bay::layout(bay, &|_| Block::AIR, &|ty| k.0.get(&ty).is_some_and(|t| t.is(flag::RAIL_TRACK)), &|ty| k.0.get(&ty).is_some_and(|t| t.is(flag::BY_RAIL))).unwrap();
+        let mut ship = Entity::new();
+        for (at, block) in &made.blocks {
+            ship.set(*at, *block);
+        }
+        for (controller, target) in &made.links {
+            link(&mut ship, *controller, *target);
+        }
+        (Yard::new(ship, RAIL), made)
+    }
+
+    #[test]
+    fn a_bay_takes_a_ship_in_holds_it_and_shoots_it_out_at_the_button() {
+        use crate::bay::Bay;
+        // The track in runs four blocks along z; the track out five blocks along x.
+        let bay = Bay { facing: [0, 1, 0], start: Pos::new(0, 0, 0), target: Pos::new(0, 0, 4), launch: Pos::new(5, 0, 4), dock_bend: false, launch_bend: false, pickup: false, button: true };
+        let (mut y, made) = bay_yard(&bay);
+        let rest = y.ship.get(bay.target);
+        y.run(6.0);
+        assert_eq!(y.core(), [0.0, 2.0, 4.0], "it rides in and stops at the resting place");
+        assert!(!y.sim.busy());
+        assert!(y.ship.get(made.occupied).active_bit(), "the bay shows it is taken");
+        assert!(y.sim.notes.is_empty());
+        // The button sends it off, and the resting place is turned back behind it.
+        y.press(made.trigger);
+        y.run(8.0);
+        assert_eq!(y.sim.notes, vec![Note::Launched { part: 1 }]);
+        assert!(y.core()[0] > 6.0, "it flew off the end of the track out: {:?}", y.core());
+        assert_eq!(y.ship.get(bay.target), rest, "the resting place points as it did");
+        assert!(!y.ship.get(made.occupied).active_bit());
+    }
+
+    #[test]
+    fn the_button_of_an_empty_bay_does_nothing_to_the_next_ship_in() {
+        use crate::bay::Bay;
+        let bay = Bay { facing: [0, 1, 0], start: Pos::new(0, 0, 0), target: Pos::new(0, 0, 4), launch: Pos::new(0, 0, 9), dock_bend: false, launch_bend: false, pickup: false, button: true };
+        let (mut y, made) = bay_yard(&bay);
+        // Pressed while the ship is still on its way in.
+        y.press(made.trigger);
+        y.run(8.0);
+        assert!(y.sim.notes.is_empty(), "{:?}", y.sim.notes);
+        assert_eq!(y.core(), [0.0, 2.0, 4.0], "it stops at the resting place all the same, though the track out runs straight on");
+        y.press(made.trigger);
+        y.run(8.0);
+        assert_eq!(y.sim.notes, vec![Note::Launched { part: 1 }]);
+        assert!(y.core()[2] > 10.0);
+    }
+
     #[test]
     fn wireless_modules_carry_a_signal_from_one_entity_to_another() {
         // On the ship a button linked to a wireless module; on the rider the

@@ -1,6 +1,8 @@
 //! The shipyard web server: stores uploaded designs and serves the browser client.
 
+mod accounts;
 mod app;
+mod auth;
 mod chat;
 mod history;
 mod importer;
@@ -27,6 +29,7 @@ async fn main() -> anyhow::Result<()> {
         data_dir: env_path("YARD_DATA_DIR", "data"),
         static_dir: env_path("YARD_STATIC_DIR", "web/dist"),
         sync_token: std::env::var("YARD_SYNC_TOKEN").ok(),
+        auth: auth::AuthConfig::from_env(),
         sync_quiet_secs: match std::env::var("YARD_SYNC_QUIET_SECS") {
             Ok(text) => text.parse().context("YARD_SYNC_QUIET_SECS must be a number of seconds")?,
             Err(_) => sync::QUIET_SECS,

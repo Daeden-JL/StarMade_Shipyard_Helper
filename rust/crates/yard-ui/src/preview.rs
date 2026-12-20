@@ -75,15 +75,24 @@ fn with_renderer(change: impl FnOnce(&mut Renderer)) {
     });
 }
 
-/// Shows these meshes, one for each segment of the model. With `frame` the
+/// One entity of the model to show: a mesh for each of its segments, and
+/// where the entity sits (the main one where it is, a docked one where its
+/// dock holds it).
+pub type Part = (Vec<((i32, i32, i32), ChunkMesh)>, [f32; 16]);
+
+/// Shows these entities, with `marks` drawn through them. With `frame` the
 /// view backs off to see the box from `low` to `high`; without, it stays
 /// where the player turned it, so a change of settings can be compared.
-pub fn show(meshes: &[((i32, i32, i32), ChunkMesh)], low: [f32; 3], high: [f32; 3], frame: bool) {
+pub fn show(parts: &[Part], marks: &crate::gl::Overlay, low: [f32; 3], high: [f32; 3], frame: bool) {
     with_renderer(|r| {
         r.clear_chunks();
-        for (key, mesh) in meshes {
-            r.set_chunk(0, *key, mesh);
+        for (group, (meshes, placed)) in parts.iter().enumerate() {
+            for (key, mesh) in meshes {
+                r.set_chunk(group, *key, mesh);
+            }
+            r.place_group(group, *placed);
         }
+        r.set_marks(marks);
         if frame {
             r.camera.frame(low, high);
         }
@@ -92,7 +101,10 @@ pub fn show(meshes: &[((i32, i32, i32), ChunkMesh)], low: [f32; 3], high: [f32; 
 
 /// Takes the model off the view.
 pub fn clear() {
-    with_renderer(Renderer::clear_chunks);
+    with_renderer(|r| {
+        r.clear_chunks();
+        r.set_marks(&crate::gl::Overlay::default());
+    });
 }
 
 /// Draws again, when the canvas has come on screen or changed size.

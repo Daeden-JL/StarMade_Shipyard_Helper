@@ -180,6 +180,34 @@ pub enum Motion {
     Fixed,
 }
 
+/// The room a shipyard has for a design, turned into the design's own block
+/// positions: the first and last block on each axis, and which of the
+/// design's axes lies along the station's `axis`. A design in a shipyard is
+/// docked by its core, which sits in the shipyard's anchor block, turned the
+/// way that block faces. `min`, `max` (one past the last block) and
+/// `anchor` are block positions on the station.
+pub fn shipyard_room(min: [i32; 3], max: [i32; 3], anchor: [i32; 3], orientation: u8, axis: i32) -> ([i32; 3], [i32; 3], Option<u8>) {
+    let dock = Dock {
+        rail: Piece { pos: Pos::new(0, 0, 0), ty: SHIPYARD_ANCHOR, orientation },
+        docker: Piece { pos: Pos::new(0, 0, 0), ty: crate::edit::CORE_TYPE, orientation: 0 },
+        turret: NO_TURN,
+        moved: Placement::SAME,
+        rotated: false,
+    };
+    let back = dock.at_rest().back();
+    let a = back.at([0, 1, 2].map(|i| (min[i] - anchor[i]) as f32));
+    let b = back.at([0, 1, 2].map(|i| (max[i] - 1 - anchor[i]) as f32));
+    let lo = [0, 1, 2].map(|i| a[i].min(b[i]).round() as i32);
+    let hi = [0, 1, 2].map(|i| a[i].max(b[i]).round() as i32);
+    let along = (0..3).contains(&axis).then(|| {
+        let mut unit = [0.0f32; 3];
+        unit[axis as usize] = 1.0;
+        let turned = turned(&back.turn, unit);
+        (0..3u8).max_by(|x, y| turned[*x as usize].abs().total_cmp(&turned[*y as usize].abs())).unwrap_or(0)
+    });
+    (lo, hi, along)
+}
+
 impl Dock {
     /// Where the docked entity's blocks are in the parent's coordinates, with
     /// the turret turn and rail movement the blueprint was saved with.
@@ -369,6 +397,25 @@ mod tests {
             moved: Placement::SAME,
             rotated: false,
         }
+    }
+
+    #[test]
+    fn a_shipyards_room_is_given_around_the_designs_core() {
+        // An anchor that faces as a design's core does: the room is the
+        // station's box, counted from the anchor.
+        let facing = (0..24u8).find(|o| frame(*o) == NO_TURN).expect("an orientation that turns nothing");
+        let (lo, hi, along) = shipyard_room([10, 20, 30], [21, 31, 131], [15, 25, 40], facing, 2);
+        assert_eq!((lo, hi, along), ([-5, -5, -10], [5, 5, 90], Some(2)));
+        // Any other way round it is the same box turned: as big, with the core inside.
+        for o in 0..24u8 {
+            let (lo, hi, along) = shipyard_room([10, 20, 30], [21, 31, 131], [15, 25, 40], o, 2);
+            let mut sizes = [0, 1, 2].map(|i| hi[i] - lo[i] + 1);
+            assert_eq!(sizes[along.unwrap() as usize], 101, "the long side is the tested one ({o})");
+            sizes.sort();
+            assert_eq!(sizes, [11, 11, 101]);
+            assert!((0..3).all(|i| lo[i] <= 0 && hi[i] >= 0));
+        }
+        assert_eq!(shipyard_room([0, 0, 0], [3, 3, 3], [1, 1, 1], facing, -1).2, None);
     }
 
     #[test]

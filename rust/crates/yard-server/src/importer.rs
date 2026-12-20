@@ -240,6 +240,8 @@ fn build(
     let mut notes = voxels.notes;
     // The model's own notes are in there already.
     notes.extend(model.notes.iter().filter(|n| !notes.contains(n)).cloned().collect::<Vec<_>>());
+    // Per turret made, the cells its barrels lift through: nothing is put there later.
+    let mut keep_clear: HashMap<String, std::collections::BTreeSet<Pos>> = HashMap::new();
     if !turrets.is_empty() && !owner.is_empty() {
         let at = |pos: [u16; 3]| Pos::new(pos[0] as i32 - core[0], pos[1] as i32 - core[1], pos[2] as i32 - core[2]);
         let (mut made, mut with_barrels, mut cleared, mut failed, mut stayed) = (0, 0, 0usize, Vec::new(), Vec::new());
@@ -247,10 +249,11 @@ fn build(
             let cells_of = |group: u32| -> std::collections::BTreeSet<Pos> { owner.iter().filter(|(_, g)| **g == group).map(|(p, _)| at(*p)).collect() };
             let (body, barrels) = (cells_of(1 + 2 * t), cells_of(2 + 2 * t));
             match dock_turret(&mut bp, catalog, &body, &barrels) {
-                Ok(Barrels::Docked(cut)) => {
+                Ok(Barrels::Docked(cut, turret, swept)) => {
                     made += 1;
                     with_barrels += 1;
                     cleared += cut;
+                    keep_clear.entry(turret).or_default().extend(swept);
                 }
                 Ok(Barrels::None) => made += 1,
                 Ok(Barrels::Stayed(why)) => {
@@ -287,9 +290,33 @@ fn build(
         // The steps the model's own slopes left: what the Smooth tool does, over each entity.
         let opts = yard_core::smooth::Smoothing { step: choices.step.max(1), inside: true, sharpen: false, slabs: choices.slabs };
         let paths: Vec<String> = bp.entities().into_iter().map(|(path, _)| path).collect();
+        // Where each entity sits, so that a block added to one is never put
+        // where a block of another already is: each is smoothed by itself and
+        // knows nothing of the turret its barrel rests against.
+        let rules = yard_core::links::Rules::new(catalog, yard_core::links::Kind::Ship);
+        let shapes = yard_core::collide::CatalogShapes::new(catalog);
+        let placed: HashMap<String, yard_core::dock::Placement> =
+            yard_core::rig::Rig::new(&bp, |ty| rules.is_track(ty), &shapes).parts.into_iter().map(|p| (p.path, p.placed)).collect();
         for path in paths {
+            let Some(part) = bp.entity(&path) else { continue };
+            let mut planned = yard_core::smooth::smooth_entity_opts(&part.entity, &opts, |b| shaper.whole(b), |b, f| shaper.reshape(b, f), |b| shaper.samples(b));
+            if let Some(mine) = placed.get(&path) {
+                let others: Vec<(yard_core::dock::Placement, &yard_core::Entity)> = bp
+                    .entities()
+                    .into_iter()
+                    .filter(|(other, _)| *other != path)
+                    .filter_map(|(other, e)| Some((placed.get(&other)?.back().then(mine), &e.entity)))
+                    .collect();
+                let clear = keep_clear.get(&path);
+                planned.retain(|(at, _)| {
+                    // A block that only changes shape takes up no new place.
+                    if !part.entity.get(*at).is_air() {
+                        return true;
+                    }
+                    !clear.is_some_and(|cells| cells.contains(at)) && !others.iter().any(|(into, entity)| into.cell(*at).is_some_and(|there| !entity.get(there).is_air()))
+                });
+            }
             let Some(part) = bp.entity_mut(&path) else { continue };
-            let planned = yard_core::smooth::smooth_entity_opts(&part.entity, &opts, |b| shaper.whole(b), |b, f| shaper.reshape(b, f), |b| shaper.samples(b));
             for (at, block) in planned {
                 part.entity.set(at, block);
             }
@@ -412,14 +439,15 @@ fn dock_turret(bp: &mut Blueprint, catalog: &Catalog, body: &std::collections::B
     let kept = [rail, Pos::new(0, 0, 0), Pos::new(down[0], down[1], down[2])];
     let turret = bp.entity_mut(&child).ok_or("the turret just made is missing")?;
     let mut cleared = 0;
-    for p in swept(&barrels, docker, points, forward, up_axis, up) {
-        if !kept.contains(&p) && !turret.entity.get(p).is_air() {
-            turret.entity.set(p, yard_core::Block::AIR);
+    let through = swept(&barrels, docker, points, forward, up_axis, up);
+    for p in &through {
+        if !kept.contains(p) && !turret.entity.get(*p).is_air() {
+            turret.entity.set(*p, yard_core::Block::AIR);
             cleared += 1;
         }
     }
     turret.header.refresh(&turret.entity);
-    Ok(Barrels::Docked(cleared))
+    Ok(Barrels::Docked(cleared, child, through))
 }
 
 /// How far up the barrels of a turret made here can lift, in degrees.
@@ -459,8 +487,9 @@ fn swept(barrels: &std::collections::BTreeSet<Pos>, about: Pos, points: usize, f
 enum Barrels {
     /// It has none.
     None,
-    /// And how many blocks of the turret were taken out of their way.
-    Docked(usize),
+    /// And how many blocks of the turret were taken out of their way, the
+    /// turret's path, and the cells of it the barrels lift through.
+    Docked(usize, String, std::collections::BTreeSet<Pos>),
     /// They are part of the turret, and why.
     Stayed(String),
 }

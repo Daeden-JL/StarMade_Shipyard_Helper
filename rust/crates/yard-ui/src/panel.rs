@@ -156,6 +156,7 @@ pub fn BuildPanel(ctx: Ctx) -> impl IntoView {
                 {tool_button(Tool::Core, "Move core", "8")}
                 {tool_button(Tool::Clone, "Clone", "9")}
                 {tool_button(Tool::Stretch, "Stretch", "0")}
+                {tool_button(Tool::Bay, "Docking bay", "B")}
             </div>
             <Show when=move || ctx.simulating.get()>
                 <div class="trying">
@@ -193,6 +194,51 @@ pub fn BuildPanel(ctx: Ctx) -> impl IntoView {
                 </p>
                 <button disabled=move || ctx.highlight.get().is_none_or(|ty| ty == edit::CORE_TYPE)
                         on:click=move |_| ctx.remove_marked_type()>"Remove block type"</button>
+            </Show>
+            <Show when=move || ctx.tool.get() == Tool::Bay>
+                <h2>"Docking bay"</h2>
+                <p class="empty">
+                    "Lays rail track that takes a ship from where it is picked up to where it rests, and from there to where it is shot out, with the logic to send it off. Click three blocks of one flat floor, on the side ships dock on; the track takes the place of those blocks."
+                </p>
+                <div class="shapes">
+                    {(0..3usize).map(|i| view! {
+                        <button class:current=move || ctx.bay.get().next == i
+                                title="Click here, then a block in the view, to choose it again"
+                                on:click=move |_| ctx.bay_take(i)>
+                            {move || format!("{}{}", work::BAY_POINTS[i], if ctx.bay.get().points[i].is_some() { " ✓" } else { "" })}
+                        </button>
+                    }).collect_view()}
+                </div>
+                <label class="check" title="Each track runs along one direction of the floor and then the other, the longer stretch first. This takes the way in the other way round.">
+                    <input type="checkbox" prop:checked=move || ctx.bay.get().dock_bend
+                           on:change=move |ev| { let on = event_target_checked(&ev); ctx.bay_set(move |c| c.dock_bend = on); }/>
+                    "Bend the way in the other way"
+                </label>
+                <label class="check" title="The same for the way out to the launch point.">
+                    <input type="checkbox" prop:checked=move || ctx.bay.get().launch_bend
+                           on:change=move |ev| { let on = event_target_checked(&ev); ctx.bay_set(move |c| c.launch_bend = on); }/>
+                    "Bend the way out the other way"
+                </label>
+                <label class="check" title="A pickup point behind the first block of the track: a ship whose rail docker comes within three blocks of it is docked there, as fleet ships are when they are called back.">
+                    <input type="checkbox" prop:checked=move || ctx.bay.get().pickup
+                           on:change=move |ev| { let on = event_target_checked(&ev); ctx.bay_set(move |c| c.pickup = on); }/>
+                    "Pickup point at the start"
+                </label>
+                <label class="check" title="A button in the floor near the resting place that sends the ship off. Without it, link your own logic to the bay's AND gate.">
+                    <input type="checkbox" prop:checked=move || ctx.bay.get().button
+                           on:change=move |ev| { let on = event_target_checked(&ev); ctx.bay_set(move |c| c.button = on); }/>
+                    "Launch button near the resting place"
+                </label>
+                <Show when=move || !ctx.bay_note.get().1.is_empty()>
+                    <p class="empty">{move || ctx.bay_note.get().1}</p>
+                </Show>
+                <div class="row">
+                    <button disabled=move || !ctx.bay_note.get().0 on:click=move |_| ctx.build_bay()>"Build the bay"</button>
+                    <button on:click=move |_| ctx.bay_reset()>"Start over"</button>
+                </div>
+                <p class="empty">
+                    "In the view: blue is the way in, green the resting place, orange the way out; yellow is the button, white the logic, which goes two and three blocks behind the floor. A ship stops at the resting place; the button sends it down the way out, where shootout rail lets it go, and the bay sets itself for the next. To try it, dock a ship to the first block and use Run in the whole-design view."
+                </p>
             </Show>
             <Show when=move || ctx.tool.get() == Tool::Turret>
                 <h2>"Make turret"</h2>
@@ -644,22 +690,77 @@ fn LinkPanel(ctx: Ctx) -> impl IntoView {
     }
 }
 
+/// A panel heading whose explanation stays folded away behind a "?" until it
+/// is asked for, so that it does not push the controls down the panel.
+fn help_head(title: &'static str, text: &'static str) -> impl IntoView {
+    let open = RwSignal::new(false);
+    view! {
+        <h2 class="help-head">
+            {title}
+            <button class="help-toggle" class:current=move || open.get() title="What this does"
+                    on:click=move |_| open.update(|o| *o = !*o)>"?"</button>
+        </h2>
+        <Show when=move || open.get()>
+            <p class="empty help-text">{text}</p>
+        </Show>
+    }
+}
+
 /// The panel of the whole-design view: how each docked entity can move, with
 /// a slider to move it by hand and a button to set them all in motion.
 #[component]
 pub fn DockPanel(ctx: Ctx) -> impl IntoView {
     use yard_core::dock::Motion;
     let moving = move || ctx.parts.with(|parts| parts.iter().filter(|p| p.range.0 < p.range.1).count());
+    // (id, name, swatch style) of the blocks a material can be swapped for, and how many more there are.
+    let swap_search = RwSignal::new(String::new());
+    let swap_matches = move || {
+        let needle = swap_search.get().trim().to_lowercase();
+        ctx.catalog.with(|blocks| {
+            // The blocks that come in shapes (wedges and the rest): armor, hull and the like.
+            let shaped: BTreeSet<u16> = blocks.iter().filter(|b| b.base != 0).map(|b| b.base).collect();
+            let mut found: Vec<(u16, String, String)> = blocks
+                .iter()
+                .filter(|b| listed(b) && shaped.contains(&b.id) && ctx.can_swap(b.id))
+                .filter(|b| needle.is_empty() || b.name.to_lowercase().contains(&needle))
+                .map(|b| (b.id, b.name.clone(), swatch(b)))
+                .collect();
+            found.sort_by(|a, b| a.1.cmp(&b.1));
+            let more = found.len().saturating_sub(LIST_LIMIT);
+            found.truncate(LIST_LIMIT);
+            (found, more)
+        })
+    };
     view! {
         <aside class="build">
-            <h2>"Whole design"</h2>
-            <p class="empty">
-                "Every docked entity where the design docks it. This view is for looking: to change blocks or links, choose an entity on the left."
-            </p>
-            <h2>"Logic and rails"</h2>
-            <p class="empty">
-                "Click a button, a switch, a door or a light, or press R over it, to use it as in the game. Logic runs by the game's rules, and rails and rotators carry what is docked to them. None of it is saved."
-            </p>
+            {help_head("Whole design", "Every docked entity where the design docks it. This view is for looking: to change blocks or links, choose an entity on the left. A material can be swapped through the whole design from here.")}
+            {help_head("Swap blocks", "Click a block under Blocks used (left) to choose the material to swap out, then choose the new block here. Every block of that material changes, in the ship and in everything docked to it, each keeping its shape and turn.")}
+            {move || match ctx.swap_from.get() {
+                None => view! {
+                    <p class="empty brief">"Pick a material under Blocks used, on the left."</p>
+                }.into_any(),
+                Some(from) => view! {
+                    <div class="row">
+                        <span class="empty">{format!("Swapping out {}: choose the new block.", ctx.block_name(from))}</span>
+                        <button on:click=move |_| ctx.swap_from.set(None)>"Cancel"</button>
+                    </div>
+                    <input class="search" type="search" placeholder="Search blocks"
+                           prop:value=move || swap_search.get()
+                           on:input=move |ev| swap_search.set(event_target_value(&ev))/>
+                    <div class="blocks swap-list">
+                        <For each=move || swap_matches().0 key=|(id, _, _)| *id let:row>
+                            <button class="block" on:click=move |_| ctx.swap_to(row.0)>
+                                <span class="swatch" style=row.2.clone()></span>
+                                {row.1.clone()}
+                            </button>
+                        </For>
+                        <Show when=move || { swap_matches().1 > 0 }>
+                            <p class="empty">{move || swap_matches().1} " more. Search to narrow the list."</p>
+                        </Show>
+                    </div>
+                }.into_any(),
+            }}
+            {help_head("Logic and rails", "Click a button, a switch, a door or a light, or press R over it, to use it as in the game. Logic runs by the game's rules, and rails and rotators carry what is docked to them. None of it is saved.")}
             <div class="row">
                 <button class:current=move || ctx.simulating.get()
                         title="What the design does by itself when the game loads it: riders travel their rails, rotators turn once"
@@ -670,11 +771,12 @@ pub fn DockPanel(ctx: Ctx) -> impl IntoView {
                         on:click=move |_| ctx.stop_sim()>"Put back as saved"</button>
             </div>
             <Switches ctx/>
-            <h2>"Docked parts in motion"</h2>
-            <p class="empty">
+            {help_head("Docked parts in motion", "Play shows turrets sweeping, rotators turning and rail riders travelling their track; the sliders move one part at a time. A part stops where it would run into another, as in the game. A part moves when it sits on a turret axis, a rotator or a run of rail.")}
+            <p class="empty brief">
                 {move || match moving() {
-                    0 => "Nothing here can move: no part sits on a turret axis, a rotator or a run of rail.".to_string(),
-                    n => format!("{n} parts can move. Play shows turrets sweeping, rotators turning and rail riders travelling their track; the sliders move one part at a time. A part stops where it would run into another, as in the game."),
+                    0 => "Nothing here can move.".to_string(),
+                    1 => "1 part can move.".to_string(),
+                    n => format!("{n} parts can move."),
                 }}
             </p>
             <div class="row">
@@ -723,6 +825,11 @@ pub fn DockPanel(ctx: Ctx) -> impl IntoView {
                                 <small>{kind} ", " {crate::thousands(part.blocks)} " blocks"</small>
                                 {part.overlapping.then(|| view! {
                                     <small class="warning">"As saved it sits inside other blocks, so nothing stops it here."</small>
+                                })}
+                                {(!part.overlapping && part.embedded > 0).then(|| view! {
+                                    <small class="warning" title="Two blocks in one place. In the game such a part can be stuck. Here those blocks pass through and the rest of the part is stopped as usual.">
+                                        {format!("{} of its blocks {} inside other blocks as saved.", part.embedded, if part.embedded == 1 { "sits" } else { "sit" })}
+                                    </small>
                                 })}
                                 {(hi > lo).then(|| view! {
                                     <div class="pose">

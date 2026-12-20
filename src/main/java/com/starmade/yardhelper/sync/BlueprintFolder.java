@@ -32,8 +32,15 @@ public final class BlueprintFolder {
     /** While it saves a blueprint, the game keeps the previous version beside it under this suffix. */
     private static final String TMP = "Tmp";
 
-    /** One blueprint as it is reported to the shipyard. */
-    public record Listed(String name, String print, boolean busy) {
+    /**
+     * One blueprint as it is reported to the shipyard.
+     *
+     * @param owner the player the game's catalog names as its owner, or empty if it names none
+     */
+    public record Listed(String name, String print, boolean busy, String owner) {
+        public Listed(String name, String print, boolean busy) {
+            this(name, print, busy, "");
+        }
     }
 
     private record Known(List<Fingerprint.Stamp> stamps, String print) {

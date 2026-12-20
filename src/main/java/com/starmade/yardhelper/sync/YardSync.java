@@ -148,6 +148,19 @@ final class YardSync {
                 throw new IOException("the shipyard answered HTTP " + status + " to a shipyard design");
             }
         }
+        for (Shipyard.YardRename rename : plan.rename()) {
+            try {
+                server.call(() -> {
+                    yards.rename(rename.yard(), rename.uid(), rename.name());
+                    return null;
+                }, SERVER_THREAD_WAIT);
+                log.accept("Sync: the design " + rename.uid() + " in a shipyard is now called \"" + rename.name() + "\".");
+                moved = true;
+            } catch (Exception e) {
+                // Asked again with the next report, for as long as the names differ.
+                log.accept("Sync: could not rename the shipyard design " + rename.uid() + ": " + e);
+            }
+        }
         for (Shipyard.YardGive give : plan.give()) {
             try {
                 String made = swap(give, catalog);
@@ -180,14 +193,26 @@ final class YardSync {
         }
         Yards.View v = view(give.yard());
         String old = give.replace();
-        if (old != null) {
-            if (v.state() != Yards.State.LOADED || !old.equals(v.loaded())) throw new Refused("the design is no longer loaded in its shipyard");
+        // The design it replaces is either loaded, or held by a shipyard with nothing loaded:
+        // one the game cannot load (its core in the wrong place, say) is replaced where it lies.
+        boolean oldLoaded = old != null && v.state() == Yards.State.LOADED && old.equals(v.loaded());
+        if (old != null && oldLoaded) {
             if (v.inUse()) throw new Refused("a player is aboard the design in the shipyard");
             if (give.expect() != null) {
                 Copy copy = copies.get(old);
                 if (copy == null || !copy.print().equals(give.expect()) || copy.changedAt() < v.changedAt()) {
                     throw new Refused("it changed in the shipyard; that version comes here first");
                 }
+            }
+        } else if (old != null) {
+            if (v.state() != Yards.State.IDLE) throw new Refused("the shipyard is not free: unload its design to let this one in");
+            boolean held = false;
+            for (Yards.Design d : v.designs()) held |= d.uid().equals(old);
+            if (!held) throw new Refused("the design is no longer in its shipyard");
+            // Unloaded, it cannot have changed since the last copy of it, if there is one.
+            Copy copy = copies.get(old);
+            if (give.expect() != null && copy != null && !copy.print().equals(give.expect())) {
+                throw new Refused("it changed in the shipyard; load it there so that version comes here first");
             }
         } else if (v.state() != Yards.State.IDLE) {
             throw new Refused("the shipyard is not free");
@@ -196,7 +221,7 @@ final class YardSync {
         Set<String> before = new HashSet<>();
         for (Yards.Design d : v.designs()) before.add(d.uid());
 
-        if (old != null) {
+        if (oldLoaded) {
             server.call(() -> {
                 yards.unload(give.yard());
                 return null;
@@ -222,7 +247,7 @@ final class YardSync {
                 return null;
             });
         } catch (Exception e) {
-            if (old != null) {
+            if (oldLoaded) {
                 try {
                     server.call(() -> {
                         yards.load(give.yard(), old);

@@ -18,11 +18,13 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** The shipyard over HTTP. */
-public final class HttpShipyard implements Shipyard, AutoCloseable {
+public final class HttpShipyard implements Shipyard, Accounts, AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String TOKEN_HEADER = "x-yard-sync-token";
     private static final String PRINT_HEADER = "x-yard-print";
     private static final Duration SHORT = Duration.ofSeconds(30);
+    /** A player is waiting in the game for the answer. */
+    private static final Duration BRIEF = Duration.ofSeconds(10);
     /** Large blueprints over a slow link. */
     private static final Duration LONG = Duration.ofMinutes(10);
 
@@ -65,6 +67,7 @@ public final class HttpShipyard implements Shipyard, AutoCloseable {
             one.put("name", l.name());
             one.put("print", l.print());
             one.put("busy", l.busy());
+            if (!l.owner().isEmpty()) one.put("owner", l.owner());
         }
         if (yards != null) {
             ArrayNode out = body.putArray("yards");
@@ -73,6 +76,18 @@ public final class HttpShipyard implements Shipyard, AutoCloseable {
                 ObjectNode one = out.addObject();
                 one.put("id", v.id());
                 one.put("station", v.station());
+                one.put("faction", v.faction());
+                if (v.space() != null) {
+                    ObjectNode space = one.putObject("space");
+                    ArrayNode min = space.putArray("min");
+                    for (int c : v.space().min()) min.add(c);
+                    ArrayNode max = space.putArray("max");
+                    for (int c : v.space().max()) max.add(c);
+                    space.put("axis", v.space().axis());
+                    ArrayNode anchor = space.putArray("anchor");
+                    for (int c : v.space().anchor()) anchor.add(c);
+                    space.put("orientation", v.space().orientation());
+                }
                 ArrayNode at = one.putArray("at");
                 for (int c : v.at()) at.add(c);
                 one.put("state", v.state().name().toLowerCase(java.util.Locale.ROOT));
@@ -95,7 +110,7 @@ public final class HttpShipyard implements Shipyard, AutoCloseable {
         for (JsonNode name : plan.path("send")) sends.add(name.asText());
         List<Fetch> fetches = new ArrayList<>();
         for (JsonNode f : plan.path("fetch")) {
-            fetches.add(new Fetch(f.path("design").asText(), f.path("name").asText(), f.path("print").asText()));
+            fetches.add(new Fetch(f.path("design").asText(), f.path("name").asText(), f.path("print").asText(), f.path("owner").asText("")));
         }
         JsonNode y = plan.path("yards");
         List<String> watch = new ArrayList<>();
@@ -107,7 +122,9 @@ public final class HttpShipyard implements Shipyard, AutoCloseable {
             gives.add(new YardGive(g.path("design").asText(), g.path("yard").asText(), text(g, "replace"), g.path("name").asText(),
                     g.path("blueprint").asText(), g.path("print").asText(), text(g, "expect")));
         }
-        return new Plan(sends, fetches, new YardPlan(watch, takes, gives));
+        List<YardRename> renames = new ArrayList<>();
+        for (JsonNode r : y.path("rename")) renames.add(new YardRename(r.path("yard").asText(), r.path("uid").asText(), r.path("name").asText()));
+        return new Plan(sends, fetches, new YardPlan(watch, takes, gives, renames));
     }
 
     /** A text field, or null where it is missing or null. */
@@ -150,6 +167,59 @@ public final class HttpShipyard implements Shipyard, AutoCloseable {
                 .build();
         int status = send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
         if (status / 100 != 2) throw refused(what, status);
+    }
+
+    @Override
+    public Answer loginLink(String player) throws IOException {
+        ObjectNode body = JSON.createObjectNode();
+        body.put("player", player);
+        return ask("/api/sync/login-link", body);
+    }
+
+    @Override
+    public Answer linkPlayer(String player, String code) throws IOException {
+        ObjectNode body = JSON.createObjectNode();
+        body.put("player", player);
+        body.put("code", code);
+        return ask("/api/sync/link-player", body);
+    }
+
+    /** Asks on a player's behalf. What the shipyard refuses comes back as its own sentence. */
+    private Answer ask(String path, ObjectNode body) throws IOException {
+        HttpRequest request = request(path, BRIEF)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body), StandardCharsets.UTF_8))
+                .build();
+        HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        JsonNode answer;
+        try {
+            answer = JSON.readTree(response.body());
+        } catch (IOException e) {
+            // Not JSON: an answer from something in between, or from a shipyard without accounts.
+            answer = null;
+        }
+        if (answer == null) answer = JSON.createObjectNode();
+        if (response.statusCode() / 100 != 2) {
+            String error = answer.path("error").asText("").trim();
+            throw new Refused(error.isEmpty() ? "The web shipyard answered HTTP " + response.statusCode() + "." : error);
+        }
+        return new Answer(answer.path("message").asText("").trim(), answer.path("url").asText("").trim());
+    }
+
+    @Override
+    public void players(Roster.Snapshot snapshot) throws IOException {
+        ObjectNode body = JSON.createObjectNode();
+        ArrayNode online = body.putArray("online");
+        for (String name : snapshot.online()) online.add(name);
+        ArrayNode factions = body.putArray("factions");
+        for (Roster.Group f : snapshot.factions()) {
+            ObjectNode one = factions.addObject();
+            one.put("id", f.id());
+            one.put("name", f.name());
+            ArrayNode members = one.putArray("members");
+            for (String name : f.members()) members.add(name);
+        }
+        post("/api/sync/players", body, "telling who is in the game");
     }
 
     /** URLEncoder writes a space as '+', which is right for a query but easy to misread. */

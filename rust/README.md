@@ -173,6 +173,18 @@ Names follow the game's rule: letters, digits, spaces, `-` and `_`, no space at 
 
 Set `YARD_SYNC_TOKEN` here and the same value in the mod to make the sync endpoints refuse anyone else. Without accounts, anyone who can open this site can still edit every design, and through the sync every blueprint in the game.
 
+
+## Accounts
+
+Off by default: anyone who can open the site can edit every design. With `YARD_AUTH=on`:
+
+- A player signs in from the game: `/shipyard` in the chat gives a link that works once, for 15 minutes. Only a player who is online can ask, and the game's agent (the mod) fetches the link with the sync secret.
+- After that they can set a password, and sign in with their player name and it. By default that too only works while the player is in the game; administrators can switch that off.
+- With a mail server set, a sign-in link can be sent by email. An account made that way can do nothing until a player is linked to it: the page shows a code, and the player types `/shipyard link <code>` in the game.
+- A design belongs to the player who made it; a blueprint of the game belongs to the owner the game's catalog names. Members of a faction see (and, unless switched off, edit) each other's designs. Who is in which faction is what the game last reported; the shipyard keeps no lists of its own. Shipyards in the game are shown to the faction their station belongs to.
+- Administrators are named in `YARD_ADMINS`. "Players and access" in the account menu sets what players see and may do, lists the accounts, and the design panel lets an administrator give a design to a player.
+- Accounts are kept in `accounts.json` in the data directory: password hashes (Argon2) and session hashes only.
+
 ## Run
 
 The [release packages](https://github.com/Daeden-JL/StarMade_Shipyard_Helper/releases/latest) hold a built server and client: unpack one and run `./start.sh /path/to/StarMade`. They are made with `scripts/package.sh` from a release build of `yard-server` and the client built by Trunk. To build from source:
@@ -196,6 +208,10 @@ To reach it from other machines, set `YARD_BIND=0.0.0.0:4280`. On a Mac the appl
 | `YARD_STATIC_DIR` | `web/dist` | The built client. |
 | `YARD_BIND` | `127.0.0.1:4280` | Use `0.0.0.0:4280` to serve other machines. |
 | `YARD_SYNC_TOKEN` | none | A secret the game server's sync agent has to send. |
+| `YARD_AUTH` | off | `on` turns accounts on: nobody uses the shipyard without signing in as a player of the game. Needs `YARD_SYNC_TOKEN` and `YARD_PUBLIC_URL`. |
+| `YARD_ADMINS` | none | Administrators, by their player names in the game, separated by commas. They see and may change everything, and set what players may. |
+| `YARD_PUBLIC_URL` | none | The address players reach the shipyard at (`https://yard.example.com`), for the sign-in links. |
+| `YARD_SMTP_HOST`, `YARD_SMTP_PORT`, `YARD_SMTP_USER`, `YARD_SMTP_PASSWORD`, `YARD_MAIL_FROM` | none | A mail server for sign-in links by email (port 587 with STARTTLS by default, 465 for TLS). Without host and from-address the email option is not offered. |
 | `YARD_SYNC_QUIET_SECS` | `20` | How long a design has to be left alone before it goes to the game. |
 
 There are no accounts yet: anyone who can reach the server can upload, open and edit every design.

@@ -161,6 +161,27 @@ final class LiveYards implements Yards {
         return out;
     }
 
+    /** The room the shipyard has for a design, or null where the game does not say. */
+    private static Space space(ShipyardCollectionManager yard) {
+        try {
+            long anchor = yard.getConnectedCorePositionBlock4();
+            if (anchor == Long.MIN_VALUE || !yard.areUnitsValid()) return null;
+            org.schema.game.common.data.SegmentPiece piece = yard.getSegmentController().getSegmentBuffer().getPointUnsave(anchor);
+            if (piece == null) return null;
+            Vector3i min = new Vector3i();
+            Vector3i max = new Vector3i();
+            yard.getYardBounds(min, max);
+            if (min.x >= max.x || min.y >= max.y || min.z >= max.z) return null;
+            int[] at = {org.schema.game.common.data.element.ElementCollection.getPosX(anchor),
+                    org.schema.game.common.data.element.ElementCollection.getPosY(anchor),
+                    org.schema.game.common.data.element.ElementCollection.getPosZ(anchor)};
+            return new Space(new int[]{min.x, min.y, min.z}, new int[]{max.x, max.y, max.z}, yard.getStackingAxis(), at, piece.getOrientation() & 0xFF);
+        } catch (Throwable t) {
+            // A game version without these: the exchange goes on without the outline.
+            return null;
+        }
+    }
+
     @Override
     public List<View> list() {
         List<View> out = new ArrayList<>();
@@ -194,8 +215,8 @@ final class LiveYards implements Yards {
                 }
             }
             Vector3i at = yard.getControllerPos();
-            out.add(new View(id(f), f.station().getRealName(), new int[]{at.x, at.y, at.z}, state, inUse,
-                    yard.getInventory().hasFreeSlot(), designs, loaded, changedAt, fullyLoaded));
+            out.add(new View(id(f), f.station().getRealName(), f.station().getFactionId(), new int[]{at.x, at.y, at.z}, state, inUse,
+                    yard.getInventory().hasFreeSlot(), designs, loaded, changedAt, fullyLoaded, space(yard)));
         }
         return out;
     }
@@ -232,6 +253,21 @@ final class LiveYards implements Yards {
     @Override
     public void create(String yard, String blueprint, String name) {
         order(find(yard), ShipyardCommandType.CATALOG_TO_DESIGN, name, blueprint);
+    }
+
+    @Override
+    public void rename(String yard, String uid, String name) {
+        for (VirtualBlueprintMetaItem m : find(yard).yard().getDesignList()) {
+            if (m.UID.equals(uid)) {
+                if (name.equals(m.virtualName)) return;
+                // What the game does when a player renames a design at the shipyard:
+                // the item gets the name and every client is told of it.
+                m.virtualName = name;
+                state().getGameState().announceMetaObject(m);
+                return;
+            }
+        }
+        throw new IllegalStateException("the shipyard does not hold " + uid);
     }
 
     @Override
