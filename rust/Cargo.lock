@@ -3004,7 +3004,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "yard-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3019,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "yard-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "roxmltree",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "yard-import"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "yard-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "yard-ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "console_error_panic_hook",
  "gloo-net",
